@@ -1,0 +1,1530 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+<#
+.SYNOPSIS
+    Comprehensive, modular, reversible security-hardening script for Windows 11 (Pro / Enterprise).
+
+.DESCRIPTION
+    ALL-OR-NOTHING BY DEFAULT: every module below runs at maximum strength on a bare invocation —
+    including the disruptive, previously opt-in ones (VBS/Credential Guard, RDP fully disabled,
+    aggressive LLMNR/NetBIOS/mDNS lockdown, Public-profile outbound firewall block, removable-media
+    execute/write denial, WSH removal, PowerShell v2 removal, privacy/telemetry reduction). Pass
+    -Lenient to fall back to the old conservative/opt-in staging. Aligned with the concepts in the
+    CIS Microsoft Windows 11 Benchmark, the Microsoft Security Baseline, and DISA STIG guidance.
+    Coverage includes:
+
+        * Microsoft Defender Antivirus configuration (cloud, PUA, network protection, scan engines)
+        * Attack Surface Reduction (ASR) rules
+        * Controlled Folder Access (ransomware)
+        * Exploit Protection (system-wide mitigations: DEP, SEHOP, ASLR, CFG)
+        * SmartScreen + Enhanced Phishing Protection
+        * User Account Control (UAC) hardening
+        * Credential / LSA protection (RunAsPPL, WDigest, NoLMHash, anonymous restrictions)
+        * Optional Virtualization-Based Security / Credential Guard / HVCI (-EnableVBS)
+        * Network protocol hardening (SMBv1 removal, SMB signing, NTLMv2, IPv6 transition tech, TCP/IP)
+        * Optional aggressive name-resolution hardening (LLMNR / NetBIOS / mDNS) (-AggressiveNetwork)
+        * Windows Defender Firewall (all profiles enabled, inbound-deny/outbound-allow baseline, dropped-
+          packet logging, risky inbound-rule audit) + optional Public-profile outbound lockdown (-RestrictOutboundFirewall)
+        * Schannel / TLS hardening (disable SSL2/3, TLS1.0/1.1; weak cipher/hash removal)
+        * PowerShell logging (script-block, module, transcription) + optional PSv2 removal
+        * Windows Script Host / AutoRun / AutoPlay / Office macro hardening
+        * Remote access hardening (RDP NLA/encryption, Remote Assistance off, WinRM auth/encryption policy)
+        * Account & password policy + advanced audit policy + event-log sizing
+        * Local-account audit (Administrators membership, Guest/built-in Administrator state, stale
+          non-expiring passwords)
+        * Risky-service lockdown, Print Spooler / PrintNightmare mitigations
+        * Vulnerable-driver blocklist, interactive-logon hardening
+        * BitLocker, Secure Boot, and TPM status audit (report only) and Windows Update sanity
+        * Windows Recall / Copilot on-device AI data-analysis controls, Smart App Control state audit
+        * Optional privacy / telemetry reduction (-IncludePrivacy)
+
+    SAFETY MODEL
+        - Supports -WhatIf: every change is preview-only and nothing is written.
+        - Creates a System Restore Point and exports affected registry roots before changing anything.
+        - Records the prior value/type of every registry setting it touches to a JSON restore manifest.
+        - Writes a full transcript and a structured change log.
+        - High-impact / opinionated behaviours are ON by default (all-or-nothing). Pass -Lenient
+          to restore the old opt-in-only staging.
+
+.PARAMETER WhatIf
+    Standard. Preview every action without applying it. STRONGLY recommended on the first run.
+
+.PARAMETER Force
+    Skip the interactive confirmation prompt.
+
+.PARAMETER Lenient
+    Escape hatch back to the old conservative behaviour: ControlledFolderAccess defaults to Audit
+    and EnableVBS/AggressiveNetwork/RestrictOutboundFirewall/DisableRDP/HardenRemovableStorage/
+    DisableWSH/DisablePowerShellV2/IncludePrivacy all default OFF. Without -Lenient, ALL of those
+    are ON — this script is all-or-nothing by default.
+
+.PARAMETER Skip
+    One or more module keys to skip. Use -ListModules to see valid keys.
+
+.PARAMETER ListModules
+    Print the module keys and exit.
+
+.PARAMETER ASRMode
+    Block (default), Audit, or Off. Audit logs would-be blocks without enforcing — good first pass.
+
+.PARAMETER ControlledFolderAccess
+    Audit (default), Block, or Off. Block is effective ransomware defense but can interrupt apps
+    that legitimately write to protected folders until you allow them.
+
+.PARAMETER EnableVBS
+    Enable Virtualization-Based Security, HVCI/Memory Integrity, and Credential Guard. Requires a
+    reboot and compatible hardware (UEFI, TPM, SLAT). Can conflict with some older/unsigned drivers
+    and certain nested-virtualization setups. OFF by default.
+
+.PARAMETER AggressiveNetwork
+    Disable LLMNR, NetBIOS-over-TCP/IP, and mDNS. High value against name-resolution spoofing/poisoning,
+    but can break local name resolution and some captive-portal / printer-discovery / device-casting
+    scenarios. OFF by default.
+
+.PARAMETER RestrictOutboundFirewall
+    Set the Public firewall profile's DefaultOutboundAction to Block (Domain/Private stay Allow). Good
+    for laptops that spend time on open/untrusted Wi-Fi. Apps used on that profile may need a one-time
+    explicit Allow rule. OFF by default; the baseline firewall module always enables all profiles with
+    inbound Block / outbound Allow and logging regardless of this switch.
+
+.PARAMETER DisableRDP
+    Fully disable inbound Remote Desktop. By default RDP is only *hardened* (NLA + TLS + High
+    encryption), not disabled.
+
+.PARAMETER HardenRemovableStorage
+    Deny execute (and write) access to removable disks. Disruptive if you use USB drives. OFF by default.
+
+.PARAMETER DisableWSH
+    Disable Windows Script Host (blocks .vbs/.js double-click + WScript/CScript). OFF by default.
+
+.PARAMETER DisablePowerShellV2
+    Remove the PowerShell 2.0 engine optional feature (PSv2 bypasses modern script-block logging).
+    OFF by default; strongly recommended.
+
+.PARAMETER IncludePrivacy
+    Apply telemetry/privacy reductions (advertising ID, activity history, consumer features, etc.).
+    OFF by default — this is privacy-adjacent rather than pure security.
+
+.PARAMETER LogDirectory
+    Where to write the transcript, change log, restore manifest, and registry backup. Defaults to
+    C:\ProgramData\Win11Hardening\<timestamp>.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Invoke-Windows11Hardening.ps1 -WhatIf
+    Dry run. Shows everything that would change. Writes nothing.
+
+.EXAMPLE
+    .\Invoke-Windows11Hardening.ps1 -Force
+    ALL-OR-NOTHING (default): every module at maximum strength, including VBS/Credential Guard,
+    RDP disabled, aggressive name-resolution lockdown, Public-profile outbound block, removable-
+    media restrictions, WSH removal, PSv2 removal, and privacy reduction. No prompts.
+
+.EXAMPLE
+    .\Invoke-Windows11Hardening.ps1 -Lenient -ASRMode Audit -ControlledFolderAccess Audit
+    Old conservative behaviour: safe baseline only, disruptive modules opt-in, two noisiest
+    features left in AUDIT mode.
+
+.EXAMPLE
+    .\Invoke-Windows11Hardening.ps1 -Skip DisableRDP,HardenRemovableStorage -Force
+    All-or-nothing run with specific modules carved out (e.g. you still need RDP or USB drives).
+
+.NOTES
+    Target host : Windows 11 Pro / Enterprise, Windows PowerShell 5.1, elevated.
+    Author      : Generated for Unwri's hardening toolkit.
+    Reversal    : See the restore manifest (RestoreManifest.json) and the .reg backups in -LogDirectory,
+                  plus the System Restore Point created at start. A reboot is required for several
+                  changes (SMBv1, VBS, PSv2, LSA protection) to take full effect.
+    DISCLAIMER  : You are responsible for testing in your environment. Run with -WhatIf first.
+#>
+
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [switch]$Force,
+    [string[]]$Skip,
+    [switch]$ListModules,
+
+    # ALL-OR-NOTHING MODE: every module runs at maximum strength by default.
+    # No more Audit/opt-in staging — pass -Lenient to fall back to the old conservative defaults.
+    [switch]$Lenient,
+
+    [ValidateSet('Block', 'Audit', 'Off')]
+    [string]$ASRMode = 'Block',
+
+    [ValidateSet('Audit', 'Block', 'Off')]
+    [string]$ControlledFolderAccess = $(if ($Lenient) { 'Audit' } else { 'Block' }),
+
+    [switch]$EnableVBS             = $(-not $Lenient),
+    [switch]$AggressiveNetwork     = $(-not $Lenient),
+    [switch]$RestrictOutboundFirewall = $(-not $Lenient),
+    [switch]$DisableRDP            = $(-not $Lenient),
+    [switch]$HardenRemovableStorage = $(-not $Lenient),
+    [switch]$DisableWSH            = $(-not $Lenient),
+    [switch]$DisablePowerShellV2   = $(-not $Lenient),
+    [switch]$IncludePrivacy        = $(-not $Lenient),
+
+    [string]$LogDirectory
+)
+
+# ----------------------------------------------------------------------------------------------------
+#  SCRIPT-SCOPE STATE
+# ----------------------------------------------------------------------------------------------------
+$Script:StartTime   = Get-Date
+$Script:Stamp       = $Script:StartTime.ToString('yyyyMMdd-HHmmss')
+$Script:ChangeLog   = New-Object System.Collections.Generic.List[object]   # restore manifest entries
+$Script:Counters    = [ordered]@{ Changed = 0; Skipped = 0; Failed = 0; Audited = 0; Recommend = 0 }
+$Script:Recommend   = New-Object System.Collections.Generic.List[string]   # manual follow-ups
+$Script:RebootNeeded = $false
+$Script:LogFile     = $null
+$Script:ManifestFile = $null
+
+# Master list of module keys (used for -Skip / -ListModules and the orchestrator).
+$Script:Modules = [ordered]@{
+    'Defender'        = 'Microsoft Defender AV engine + cloud protection'
+    'ASR'             = 'Attack Surface Reduction rules'
+    'CFA'             = 'Controlled Folder Access (ransomware)'
+    'Exploit'         = 'Exploit Protection (system-wide mitigations)'
+    'SmartScreen'     = 'SmartScreen + Enhanced Phishing Protection'
+    'UAC'             = 'User Account Control hardening'
+    'LSA'             = 'Credential / LSA protection'
+    'VBS'             = 'Virtualization-Based Security / Credential Guard (switch-gated)'
+    'Network'         = 'SMB / NTLM / IPv6-transition / TCP-IP / mDNS hardening'
+    'Firewall'        = 'Windows Defender Firewall profiles, logging, rule audit (+ optional Public outbound block)'
+    'Schannel'        = 'TLS / Schannel protocol + cipher hardening'
+    'PowerShellLog'   = 'PowerShell script-block / module / transcription logging'
+    'Execution'       = 'Windows Script Host / AutoRun / AutoPlay / Office macros'
+    'RemoteAccess'    = 'RDP + Remote Assistance + WinRM hardening'
+    'AccountPolicy'   = 'Password + account lockout policy'
+    'LocalAccounts'   = 'Local Administrators/Guest audit, stale non-expiring passwords'
+    'AuditPolicy'     = 'Advanced audit policy + event-log sizing'
+    'Services'        = 'Risky-service lockdown'
+    'PrintSpooler'    = 'Print Spooler / PrintNightmare mitigations'
+    'RemovableMedia'  = 'Removable storage controls (switch-gated)'
+    'KernelDriver'    = 'Vulnerable-driver blocklist + kernel protections'
+    'InteractiveLogon'= 'Logon screen + cached-credential hardening'
+    'BitLocker'       = 'BitLocker / Secure Boot / TPM status audit (report only)'
+    'WindowsUpdate'   = 'Windows Update sanity'
+    'AIFeatures'      = 'Windows Recall / Copilot on-device AI data-analysis controls'
+    'Privacy'         = 'Telemetry / privacy reduction (switch-gated)'
+}
+
+if ($ListModules) {
+    Write-Host "`nAvailable module keys (use with -Skip):`n" -ForegroundColor Cyan
+    foreach ($k in $Script:Modules.Keys) { '{0,-18} {1}' -f $k, $Script:Modules[$k] | Write-Host }
+    Write-Host ''
+    return
+}
+
+# ----------------------------------------------------------------------------------------------------
+#  HELPER FUNCTIONS
+# ----------------------------------------------------------------------------------------------------
+
+function Write-Log {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('INFO', 'CHANGE', 'AUDIT', 'WARN', 'ERROR', 'SKIP', 'STEP', 'OK', 'RECOMMEND')]
+        [string]$Level = 'INFO'
+    )
+    $ts   = (Get-Date).ToString('HH:mm:ss')
+    $line = '[{0}] [{1,-9}] {2}' -f $ts, $Level, $Message
+    $color = switch ($Level) {
+        'CHANGE'    { 'Green' }
+        'AUDIT'     { 'DarkCyan' }
+        'WARN'      { 'Yellow' }
+        'ERROR'     { 'Red' }
+        'SKIP'      { 'DarkGray' }
+        'STEP'      { 'Cyan' }
+        'OK'        { 'Green' }
+        'RECOMMEND' { 'Magenta' }
+        default     { 'Gray' }
+    }
+    Write-Host $line -ForegroundColor $color
+    if ($Script:LogFile) { Add-Content -LiteralPath $Script:LogFile -Value $line -Encoding UTF8 }
+}
+
+function Add-Recommendation {
+    param([Parameter(Mandatory)][string]$Text)
+    $Script:Recommend.Add($Text) | Out-Null
+    $Script:Counters.Recommend++
+    Write-Log -Level RECOMMEND -Message $Text
+}
+
+function Initialize-Environment {
+    if (-not $LogDirectory) {
+        $LogDirectory = Join-Path $env:ProgramData ("Win11Hardening\{0}" -f $Script:Stamp)
+    }
+    if (-not (Test-Path -LiteralPath $LogDirectory)) {
+        New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
+    }
+    $Script:LogDir       = (Resolve-Path -LiteralPath $LogDirectory).Path
+    $Script:LogFile      = Join-Path $Script:LogDir 'Hardening.log'
+    $Script:ManifestFile = Join-Path $Script:LogDir 'RestoreManifest.json'
+    $Script:TranscriptFile = Join-Path $Script:LogDir 'Transcript.txt'
+    $Script:RegBackupDir = Join-Path $Script:LogDir 'RegistryBackup'
+    New-Item -ItemType Directory -Path $Script:RegBackupDir -Force | Out-Null
+    try { Start-Transcript -LiteralPath $Script:TranscriptFile -ErrorAction Stop | Out-Null } catch {}
+}
+
+function Get-HostInfo {
+    # CIM/WMI can be unavailable on locked-down or freshly-imaged hosts; fall back to the registry
+    # and .NET so a WMI hiccup never aborts the run before a single hardening module executes.
+    $os = $null; $cs = $null
+    try { $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop } catch {
+        Write-Warning ("Win32_OperatingSystem CIM query failed ({0}); using registry fallback for OS info." -f $_.Exception.Message)
+    }
+    try { $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop } catch {
+        Write-Warning ("Win32_ComputerSystem CIM query failed ({0}); using environment fallback for computer name." -f $_.Exception.Message)
+    }
+    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $buildNum = if ($os) { $os.BuildNumber } elseif ($cv) { $cv.CurrentBuildNumber } else { 0 }
+    [pscustomobject]@{
+        Caption     = if ($os) { $os.Caption } elseif ($cv) { $cv.ProductName } else { 'Unknown' }
+        Version     = if ($os) { $os.Version } else { [Environment]::OSVersion.Version.ToString() }
+        Build       = $buildNum
+        Edition     = if ($cv) { $cv.EditionID } else { 'Unknown' }
+        IsWin11     = [int]$buildNum -ge 22000
+        Is64        = [Environment]::Is64BitOperatingSystem
+        Computer    = if ($cs) { $cs.Name } else { $env:COMPUTERNAME }
+        PSVersion   = $PSVersionTable.PSVersion.ToString()
+        PSEdition   = $PSVersionTable.PSEdition
+    }
+}
+
+function New-RestorePointSafe {
+    if ($WhatIfPreference) { Write-Log -Level SKIP -Message 'WhatIf: restore point not created.'; return }
+    try {
+        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
+        # Allow back-to-back restore points (default throttle is 24h).
+        New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' `
+            -Name 'SystemRestorePointCreationFrequency' -Value 0 -PropertyType DWord -Force -ErrorAction SilentlyContinue | Out-Null
+        Checkpoint-Computer -Description ("Pre-Hardening {0}" -f $Script:Stamp) -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
+        Write-Log -Level OK -Message 'System Restore Point created.'
+    } catch {
+        Write-Log -Level WARN -Message ("Could not create a restore point ({0}). System Protection may be off. Continuing." -f $_.Exception.Message)
+        Add-Recommendation 'System Protection appears disabled; consider enabling it for rollback safety.'
+    }
+}
+
+function Backup-RegistryRoots {
+    if ($WhatIfPreference) { Write-Log -Level SKIP -Message 'WhatIf: registry backup skipped.'; return }
+    $roots = @(
+        'HKLM\SOFTWARE\Policies',
+        'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies',
+        'HKLM\SOFTWARE\Microsoft\Windows Defender',
+        'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon',
+        'HKLM\SYSTEM\CurrentControlSet\Control\Lsa',
+        'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL',
+        'HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard',
+        'HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server',
+        'HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'
+    )
+    foreach ($r in $roots) {
+        $safe = ($r -replace '[\\:]', '_')
+        $out  = Join-Path $Script:RegBackupDir ("{0}.reg" -f $safe)
+        & reg.exe export $r $out /y *> $null
+    }
+    Write-Log -Level OK -Message ("Registry roots exported to {0}" -f $Script:RegBackupDir)
+}
+
+function Save-Manifest {
+    if ($WhatIfPreference) { return }
+    try { $Script:ChangeLog | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Script:ManifestFile -Encoding UTF8 } catch {}
+}
+
+function Save-RunSummary {
+    param([pscustomobject]$HostInfo)
+    try {
+        $summaryFile = Join-Path $Script:LogDir 'RunSummary.json'
+        [pscustomobject]@{
+            StartTime   = $Script:StartTime.ToString('o')
+            EndTime     = (Get-Date).ToString('o')
+            WhatIf      = [bool]$WhatIfPreference
+            Host        = $HostInfo
+            Options     = [ordered]@{
+                ASRMode                = $ASRMode
+                ControlledFolderAccess = $ControlledFolderAccess
+                EnableVBS              = [bool]$EnableVBS
+                AggressiveNetwork      = [bool]$AggressiveNetwork
+                RestrictOutboundFirewall = [bool]$RestrictOutboundFirewall
+                DisableRDP             = [bool]$DisableRDP
+                HardenRemovableStorage = [bool]$HardenRemovableStorage
+                DisableWSH             = [bool]$DisableWSH
+                DisablePowerShellV2    = [bool]$DisablePowerShellV2
+                IncludePrivacy         = [bool]$IncludePrivacy
+                Skip                   = $Skip
+            }
+            Counters       = $Script:Counters
+            RebootNeeded   = $Script:RebootNeeded
+            Recommendations = $Script:Recommend
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $summaryFile -Encoding UTF8
+        Write-Log -Level OK -Message ("Run summary written: {0}" -f $summaryFile)
+    } catch {
+        Write-Log -Level WARN -Message ("Could not write RunSummary.json: {0}" -f $_.Exception.Message)
+    }
+}
+
+function Invoke-Native {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([Parameter(Mandatory)][string]$File, [string[]]$Arguments, [string]$Label)
+    $disp = if ($Label) { $Label } else { "$File $($Arguments -join ' ')" }
+    if (-not $PSCmdlet.ShouldProcess($disp, 'run')) { Write-Log -Level SKIP -Message "WhatIf: $disp"; return $true }
+    try {
+        $out = & $File @Arguments 2>&1
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            Write-Log -Level WARN -Message ("{0} -> exit {1}: {2}" -f $disp, $LASTEXITCODE, ($out -join '; '))
+            return $false
+        }
+        return $true
+    } catch {
+        Write-Log -Level ERROR -Message ("{0} failed: {1}" -f $disp, $_.Exception.Message)
+        $Script:Counters.Failed++
+        return $false
+    }
+}
+
+# Core registry setter: records prior value/type, supports -WhatIf, logs, updates counters.
+function Set-RegValue {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)]$Value,
+        [ValidateSet('DWord', 'QWord', 'String', 'ExpandString', 'MultiString', 'Binary')]
+        [string]$Type = 'DWord',
+        [string]$Note,
+        [switch]$Reboot
+    )
+    # Capture prior state (read is harmless even in WhatIf).
+    $old = $null; $oldType = $null; $existed = $false
+    try {
+        $existing = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+        $old = $existing.$Name; $existed = $true
+        $oldType = (Get-Item -LiteralPath $Path).GetValueKind($Name).ToString()
+    } catch { $existed = $false }
+
+    if ($existed -and ("$old" -eq "$Value") -and ($oldType -eq $Type)) {
+        Write-Log -Level SKIP -Message ("{0}\{1} already = {2}" -f $Path, $Name, $Value)
+        $Script:Counters.Skipped++
+        return
+    }
+
+    $desc = "{0}\{1} = {2} ({3}){4}" -f $Path, $Name, $Value, $Type, ($(if ($Note) { "  [$Note]" }))
+    if (-not $PSCmdlet.ShouldProcess($desc, 'set registry value')) {
+        Write-Log -Level SKIP -Message "WhatIf: $desc"
+        return
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force -ErrorAction Stop | Out-Null
+        $Script:ChangeLog.Add([pscustomobject]@{
+            Type = 'Registry'; Path = $Path; Name = $Name; OldExisted = $existed
+            OldValue = $old; OldType = $oldType; NewValue = $Value; NewType = $Type; Note = $Note
+        }) | Out-Null
+        Write-Log -Level CHANGE -Message $desc
+        $Script:Counters.Changed++
+        if ($Reboot) { $Script:RebootNeeded = $true }
+    } catch {
+        Write-Log -Level ERROR -Message ("Failed: {0} -> {1}" -f $desc, $_.Exception.Message)
+        $Script:Counters.Failed++
+    }
+}
+
+# Apply an array of [pscustomobject]@{Path;Name;Value;Type;Note;Reboot}
+function Set-RegSet {
+    param([Parameter(Mandatory)][object[]]$Settings)
+    foreach ($s in $Settings) {
+        $p = @{ Path = $s.Path; Name = $s.Name; Value = $s.Value }
+        if ($s.PSObject.Properties.Name -contains 'Type'   -and $s.Type)   { $p.Type   = $s.Type }
+        if ($s.PSObject.Properties.Name -contains 'Note'   -and $s.Note)   { $p.Note   = $s.Note }
+        if ($s.PSObject.Properties.Name -contains 'Reboot' -and $s.Reboot) { $p.Reboot = $true }
+        Set-RegValue @p
+    }
+}
+
+# Registry setter via reg.exe — used for Schannel keys whose names contain '/' (e.g. "RC4 128/128"),
+# which the PowerShell registry provider mis-parses as a path separator.
+function Set-RegValueRaw {
+    param(
+        [Parameter(Mandatory)][string]$KeyPath,      # e.g. HKLM\...\Ciphers\RC4 128/128
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Type,         # REG_DWORD etc.
+        [Parameter(Mandatory)][string]$Data,
+        [string]$Note
+    )
+    $desc = "{0}\{1} = {2}{3}" -f $KeyPath, $Name, $Data, ($(if ($Note) { "  [$Note]" }))
+    if (-not $PSCmdlet.ShouldProcess($desc, 'set registry value (reg.exe)')) {
+        Write-Log -Level SKIP -Message "WhatIf: $desc"; return
+    }
+    $ok = Invoke-Native -File 'reg.exe' -Arguments @('add', $KeyPath, '/v', $Name, '/t', $Type, '/d', $Data, '/f') -Label $desc
+    if ($ok) {
+        $Script:ChangeLog.Add([pscustomobject]@{ Type = 'RegistryRaw'; Path = $KeyPath; Name = $Name; NewValue = $Data; NewType = $Type; Note = $Note }) | Out-Null
+        Write-Log -Level CHANGE -Message $desc
+        $Script:Counters.Changed++
+    }
+}
+
+function Disable-ServiceSafe {
+    param([Parameter(Mandatory)][string]$Name, [string]$Reason)
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $svc) { Write-Log -Level SKIP -Message ("Service '{0}' not present." -f $Name); return }
+    if ($svc.StartType -eq 'Disabled') { Write-Log -Level SKIP -Message ("Service '{0}' already disabled." -f $Name); $Script:Counters.Skipped++; return }
+    $desc = "Disable service '{0}'{1}" -f $Name, ($(if ($Reason) { " — $Reason" }))
+    if (-not $PSCmdlet.ShouldProcess($Name, 'disable service')) { Write-Log -Level SKIP -Message "WhatIf: $desc"; return }
+    try {
+        Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+        Set-Service  -Name $Name -StartupType Disabled -ErrorAction Stop
+        $Script:ChangeLog.Add([pscustomobject]@{ Type = 'Service'; Name = $Name; OldValue = $svc.StartType.ToString(); NewValue = 'Disabled'; Note = $Reason }) | Out-Null
+        Write-Log -Level CHANGE -Message $desc
+        $Script:Counters.Changed++
+    } catch {
+        Write-Log -Level ERROR -Message ("{0} failed: {1}" -f $desc, $_.Exception.Message)
+        $Script:Counters.Failed++
+    }
+}
+
+function Get-AuditSubcategoryState {
+    param([Parameter(Mandatory)][string]$Subcategory)
+    try {
+        $csv = & auditpol.exe /get /subcategory:"$Subcategory" /r 2>$null | ConvertFrom-Csv
+        if ($csv) { return $csv[0].'Inclusion Setting' }
+    } catch {}
+    return $null
+}
+
+function Get-EventLogMaxSize {
+    param([Parameter(Mandatory)][string]$LogName)
+    try {
+        $out  = & wevtutil.exe gl "$LogName" 2>$null
+        $line = $out | Where-Object { $_ -match '^\s*maxSize:\s*(\d+)' }
+        if ($line -and ($line -match '(\d+)')) { return [int64]$Matches[1] }
+    } catch {}
+    return $null
+}
+
+function Write-Step { param([string]$Title) Write-Log -Level STEP -Message ("===== {0} =====" -f $Title) }
+function Test-Skip  { param([string]$Key) if ($Skip -and ($Skip -contains $Key)) { Write-Log -Level SKIP -Message ("Module '{0}' skipped by -Skip." -f $Key); return $true } return $false }
+
+# ====================================================================================================
+#  MODULES
+# ====================================================================================================
+
+function Invoke-Defender {
+    Write-Step 'Microsoft Defender Antivirus'
+    if (-not (Get-Command Set-MpPreference -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'Defender cmdlets unavailable (third-party AV may have taken over). Skipping.'
+        Add-Recommendation 'Verify Microsoft Defender is the active AV, or that your third-party AV is fully configured.'
+        return
+    }
+    try {
+        $status = Get-MpComputerStatus -ErrorAction Stop
+        Write-Log -Level INFO -Message ("AV enabled: {0} | RealTime: {1} | Tamper Protection: {2}" -f $status.AntivirusEnabled, $status.RealTimeProtectionEnabled, $status.IsTamperProtected)
+        if (-not $status.IsTamperProtected) { Add-Recommendation 'Enable Tamper Protection in Windows Security (it cannot be reliably set via script/policy on consumer builds).' }
+    } catch { Write-Log -Level WARN -Message ("Get-MpComputerStatus failed: {0}" -f $_.Exception.Message) }
+
+    $pref = @{
+        DisableRealtimeMonitoring       = $false
+        DisableBehaviorMonitoring       = $false
+        DisableIOAVProtection           = $false   # scan downloaded files & attachments
+        DisableScriptScanning           = $false
+        DisableArchiveScanning          = $false
+        DisableEmailScanning            = $false
+        DisableRemovableDriveScanning   = $false
+        DisableScanningNetworkFiles     = $false
+        MAPSReporting                   = 'Advanced'        # cloud-delivered protection
+        SubmitSamplesConsent            = 'SendSafeSamples'
+        CloudBlockLevel                 = 'High'
+        CloudExtendedTimeout            = 50
+        PUAProtection                   = 'Enabled'         # potentially unwanted apps
+        EnableNetworkProtection         = 'Enabled'         # block outbound to malicious hosts
+        SignatureScheduleDay            = 'Everyday'
+        CheckForSignaturesBeforeRunningScan = $true
+        EnableControlledFolderAccess    = (@{ Audit = 'AuditMode'; Block = 'Enabled'; Off = 'Disabled' }[$ControlledFolderAccess])
+    }
+    if (-not $PSCmdlet.ShouldProcess('Set-MpPreference (engine + cloud + network protection)', 'configure')) {
+        Write-Log -Level SKIP -Message 'WhatIf: Defender preferences not applied.'
+    } else {
+        try {
+            Set-MpPreference @pref -ErrorAction Stop
+            $Script:ChangeLog.Add([pscustomobject]@{ Type = 'Defender'; Name = 'MpPreference'; NewValue = ($pref.Keys -join ',') }) | Out-Null
+            Write-Log -Level CHANGE -Message ('Defender preferences applied (CFA mode = {0}, NetworkProtection = block).' -f $ControlledFolderAccess)
+            $Script:Counters.Changed++
+        } catch {
+            Write-Log -Level ERROR -Message ("Set-MpPreference failed: {0}" -f $_.Exception.Message)
+            $Script:Counters.Failed++
+        }
+    }
+
+    # Force a signature update (non-fatal).
+    if (Get-Command Update-MpSignature -ErrorAction SilentlyContinue) {
+        if ($PSCmdlet.ShouldProcess('Defender signatures', 'update')) {
+            try { Update-MpSignature -ErrorAction Stop; Write-Log -Level OK -Message 'Defender signatures updated.' }
+            catch { Write-Log -Level WARN -Message ("Signature update skipped: {0}" -f $_.Exception.Message) }
+        }
+    }
+
+    # Audit (report) any existing exclusions — attackers add these to carve out safe zones.
+    try {
+        $mp = Get-MpPreference -ErrorAction Stop
+        foreach ($pair in @(@('Path', $mp.ExclusionPath), @('Process', $mp.ExclusionProcess), @('Extension', $mp.ExclusionExtension), @('IP', $mp.ExclusionIpAddress))) {
+            if ($pair[1]) {
+                Write-Log -Level WARN -Message ("Defender {0} exclusion(s): {1}" -f $pair[0], ($pair[1] -join ', '))
+                Add-Recommendation ("Review Defender {0} exclusions and remove any you did not create." -f $pair[0])
+            }
+        }
+    } catch {}
+}
+
+function Invoke-ASR {
+    Write-Step ('Attack Surface Reduction rules (mode: {0})' -f $ASRMode)
+    if ($ASRMode -eq 'Off') { Write-Log -Level SKIP -Message 'ASRMode = Off; not configuring ASR rules.'; return }
+    if (-not (Get-Command Set-MpPreference -ErrorAction SilentlyContinue)) { Write-Log -Level WARN -Message 'Defender cmdlets unavailable; skipping ASR.'; return }
+
+    # GUID -> friendly name. Two rules are commonly disruptive and are forced to AuditMode even in Block mode.
+    $rules = [ordered]@{
+        '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'Block abuse of exploited vulnerable signed drivers'
+        '7674ba52-37eb-4a4f-a9a1-f0f9a1619a2c' = 'Block Adobe Reader from creating child processes'
+        'd4f940ab-401b-4efc-aadc-ad5f3c50688a' = 'Block all Office apps from creating child processes'
+        '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' = 'Block credential stealing from LSASS'
+        'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550' = 'Block executable content from email/webmail'
+        '5beb7efe-fd9a-4556-801d-275e5ffc04cc' = 'Block execution of obfuscated scripts'
+        'd3e037e1-3eb8-44c8-a917-57927947596d' = 'Block JS/VBScript launching downloaded executables'
+        '3b576869-a4ec-4529-8536-b80a7769e899' = 'Block Office apps creating executable content'
+        '75668c1f-73b5-4cf0-bb93-3ecf5cb7cc84' = 'Block Office apps injecting code into other processes'
+        '26190899-1602-49e8-8b27-eb1d0a1ce869' = 'Block Office comms app creating child processes'
+        'e6db77e5-3df2-4cf1-b95a-636979351e5b' = 'Block persistence via WMI event subscription'
+        'b2b3f03d-6a65-4f7b-a9c7-1c7ef74a9ba4' = 'Block untrusted/unsigned processes from USB'
+        '92e97fa1-2edf-4476-bdd6-9dd0b4dddc7b' = 'Block Win32 API calls from Office macros'
+        'c1db55ab-c21a-4637-bb3f-a12568109d35' = 'Use advanced ransomware protection'
+        '01443614-cd74-433a-b99e-2ecdc07bfc25' = 'Block executables unless prevalence/age/trusted (DISRUPTIVE)'
+        'd1e49aac-8f56-4280-b9ba-993a6d77406c' = 'Block process creation from PSExec/WMI (DISRUPTIVE)'
+    }
+    $forceAudit = @('01443614-cd74-433a-b99e-2ecdc07bfc25', 'd1e49aac-8f56-4280-b9ba-993a6d77406c')
+    $ids = @(); $actions = @()
+    foreach ($g in $rules.Keys) {
+        $action = switch ($ASRMode) { 'Block' { 'Enabled' } 'Audit' { 'AuditMode' } }
+        if (($ASRMode -eq 'Block') -and ($forceAudit -contains $g)) {
+            $action = 'AuditMode'
+            Add-Recommendation ("ASR '{0}' left in Audit (commonly disruptive). Review event 1121/1122, then enable Block." -f $rules[$g])
+        }
+        $ids += $g; $actions += $action
+        Write-Log -Level INFO -Message ("ASR {0} -> {1} : {2}" -f $g, $action, $rules[$g])
+    }
+    if (-not $PSCmdlet.ShouldProcess(('Set {0} ASR rules' -f $ids.Count), 'configure')) { Write-Log -Level SKIP -Message 'WhatIf: ASR rules not applied.'; return }
+    try {
+        Set-MpPreference -AttackSurfaceReductionRules_Ids $ids -AttackSurfaceReductionRules_Actions $actions -ErrorAction Stop
+        $Script:ChangeLog.Add([pscustomobject]@{ Type = 'ASR'; Name = 'Rules'; NewValue = ($ids -join ',') }) | Out-Null
+        Write-Log -Level CHANGE -Message ('{0} ASR rules configured.' -f $ids.Count)
+        $Script:Counters.Changed++
+        if ($ASRMode -eq 'Audit') { $Script:Counters.Audited++ }
+    } catch {
+        Write-Log -Level ERROR -Message ("ASR configuration failed: {0}" -f $_.Exception.Message)
+        $Script:Counters.Failed++
+    }
+}
+
+function Invoke-CFA {
+    Write-Step ('Controlled Folder Access (mode: {0})' -f $ControlledFolderAccess)
+    # Defender module set CFA mode above; here we record intent and surface guidance.
+    if ($ControlledFolderAccess -eq 'Block') {
+        Add-Recommendation 'Controlled Folder Access is in BLOCK mode. If a trusted app is blocked, add it under Windows Security > Ransomware protection > Allow an app.'
+    } elseif ($ControlledFolderAccess -eq 'Audit') {
+        Add-Recommendation 'Controlled Folder Access is in AUDIT mode. Review event 1123/1124 in Microsoft-Windows-Windows Defender/Operational, then switch to -ControlledFolderAccess Block.'
+        $Script:Counters.Audited++
+    }
+    Write-Log -Level INFO -Message 'CFA mode applied via Defender module.'
+}
+
+function Invoke-Exploit {
+    Write-Step 'Exploit Protection (system-wide mitigations)'
+    if (-not (Get-Command Set-ProcessMitigation -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'Set-ProcessMitigation unavailable; skipping.'; return
+    }
+    if (-not $PSCmdlet.ShouldProcess('System mitigations: DEP, SEHOP, BottomUp ASLR, HighEntropy, CFG', 'enable')) {
+        Write-Log -Level SKIP -Message 'WhatIf: exploit-protection mitigations not applied.'; return
+    }
+    foreach ($m in 'DEP', 'SEHOP', 'BottomUp', 'HighEntropy', 'CFG') {
+        try {
+            Set-ProcessMitigation -System -Enable $m -ErrorAction Stop
+            Write-Log -Level CHANGE -Message ("System mitigation enabled: {0}" -f $m)
+            $Script:Counters.Changed++
+        } catch {
+            Write-Log -Level WARN -Message ("Mitigation '{0}' not applied: {1}" -f $m, $_.Exception.Message)
+        }
+    }
+    $Script:ChangeLog.Add([pscustomobject]@{ Type = 'ExploitProtection'; Name = 'System'; NewValue = 'DEP,SEHOP,BottomUp,HighEntropy,CFG' }) | Out-Null
+    Add-Recommendation 'Mandatory ASLR (ForceRelocateImages) was intentionally NOT forced system-wide (breaks some apps). Enable per-app in Windows Security > Exploit protection if desired.'
+}
+
+function Invoke-SmartScreen {
+    Write-Step 'SmartScreen + Enhanced Phishing Protection'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableSmartScreen'; Value = 1; Note = 'App/file SmartScreen on' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'ShellSmartScreenLevel'; Value = 'Block'; Type = 'String'; Note = 'Block, not just warn' }
+        # Microsoft Edge
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SmartScreenEnabled'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'SmartScreenPuaEnabled'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'PreventSmartScreenPromptOverride'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'; Name = 'PreventSmartScreenPromptOverrideForFiles'; Value = 1 }
+        # Enhanced Phishing Protection (Win11) — warns on password reuse / unsafe entry
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WTDS\Components'; Name = 'ServiceEnabled'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WTDS\Components'; Name = 'NotifyMalicious'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WTDS\Components'; Name = 'NotifyPasswordReuse'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WTDS\Components'; Name = 'NotifyUnsafeApp'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WTDS\Components'; Name = 'CaptureThreatWindow'; Value = 1 }
+    )
+}
+
+function Invoke-UAC {
+    Write-Step 'User Account Control (UAC)'
+    $p = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $p; Name = 'EnableLUA'; Value = 1; Note = 'UAC on'; Reboot = $true }
+        [pscustomobject]@{ Path = $p; Name = 'ConsentPromptBehaviorAdmin'; Value = 2; Note = 'Prompt for consent on secure desktop' }
+        [pscustomobject]@{ Path = $p; Name = 'ConsentPromptBehaviorUser'; Value = 1; Note = 'Standard users prompted for credentials' }
+        [pscustomobject]@{ Path = $p; Name = 'PromptOnSecureDesktop'; Value = 1 }
+        [pscustomobject]@{ Path = $p; Name = 'EnableInstallerDetection'; Value = 1 }
+        [pscustomobject]@{ Path = $p; Name = 'EnableSecureUIAPaths'; Value = 1 }
+        [pscustomobject]@{ Path = $p; Name = 'EnableUIADesktopToggle'; Value = 0 }
+        [pscustomobject]@{ Path = $p; Name = 'FilterAdministratorToken'; Value = 1; Note = 'Admin Approval Mode for built-in Administrator' }
+        [pscustomobject]@{ Path = $p; Name = 'EnableVirtualization'; Value = 1 }
+    )
+}
+
+function Invoke-LSA {
+    Write-Step 'Credential / LSA protection'
+    $lsa = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $lsa; Name = 'RunAsPPL'; Value = 1; Note = 'LSA protection (anti credential-dump)'; Reboot = $true }
+        [pscustomobject]@{ Path = $lsa; Name = 'RunAsPPLBoot'; Value = 1; Reboot = $true }
+        [pscustomobject]@{ Path = $lsa; Name = 'NoLMHash'; Value = 1; Note = 'Do not store LM hash' }
+        [pscustomobject]@{ Path = $lsa; Name = 'LmCompatibilityLevel'; Value = 5; Note = 'Send NTLMv2 only, refuse LM & NTLM' }
+        [pscustomobject]@{ Path = $lsa; Name = 'RestrictAnonymous'; Value = 1 }
+        [pscustomobject]@{ Path = $lsa; Name = 'RestrictAnonymousSAM'; Value = 1 }
+        [pscustomobject]@{ Path = $lsa; Name = 'EveryoneIncludesAnonymous'; Value = 0 }
+        [pscustomobject]@{ Path = $lsa; Name = 'LimitBlankPasswordUse'; Value = 1; Note = 'Local accounts with blank pw: console only' }
+        [pscustomobject]@{ Path = "$lsa\MSV1_0"; Name = 'NTLMMinClientSec'; Value = 537395200; Note = 'Require NTLMv2 + 128-bit (0x20080000)' }
+        [pscustomobject]@{ Path = "$lsa\MSV1_0"; Name = 'NTLMMinServerSec'; Value = 537395200; Note = 'Require NTLMv2 + 128-bit (0x20080000)' }
+        [pscustomobject]@{ Path = "$lsa\MSV1_0"; Name = 'allownullsessionfallback'; Value = 0 }
+        [pscustomobject]@{ Path = "$lsa\pku2u"; Name = 'AllowOnlineID'; Value = 0 }
+        # Block credential theft via WDigest cleartext caching
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest'; Name = 'UseLogonCredential'; Value = 0; Note = 'No cleartext creds in LSASS' }
+        # Restrict remote SAM enumeration to Administrators
+        [pscustomobject]@{ Path = $lsa; Name = 'RestrictRemoteSAM'; Value = 'O:BAG:BAD:(A;;RC;;;BA)'; Type = 'String'; Note = 'Remote SAM: Admins only' }
+    )
+    Add-Recommendation 'LSA protection (RunAsPPL) takes effect after reboot; if any legitimate LSA plugin/SSO breaks, remove RunAsPPL/RunAsPPLBoot from HKLM\SYSTEM\CurrentControlSet\Control\Lsa.'
+}
+
+function Invoke-VBS {
+    Write-Step 'Virtualization-Based Security / Credential Guard / HVCI'
+    if (-not $EnableVBS) { Write-Log -Level SKIP -Message 'VBS not requested (-EnableVBS to enable). Skipping.'; return }
+    $dg = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $dg; Name = 'EnableVirtualizationBasedSecurity'; Value = 1; Reboot = $true }
+        [pscustomobject]@{ Path = $dg; Name = 'RequirePlatformSecurityFeatures'; Value = 1; Note = '1=Secure Boot (3 adds DMA protection)'; Reboot = $true }
+        [pscustomobject]@{ Path = "$dg\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = 'Enabled'; Value = 1; Note = 'Memory Integrity (HVCI)'; Reboot = $true }
+        [pscustomobject]@{ Path = "$dg\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = 'WasEnabledBy'; Value = 0; Reboot = $true }
+        [pscustomobject]@{ Path = "$dg\Scenarios\CredentialGuard"; Name = 'Enabled'; Value = 1; Reboot = $true }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa'; Name = 'LsaCfgFlags'; Value = 1; Note = 'Credential Guard with UEFI lock'; Reboot = $true }
+    )
+    Add-Recommendation 'VBS/HVCI/Credential Guard require a reboot and compatible hardware. If a kernel driver (incl. some VPN/AV drivers) fails to load afterward, update it or remove the HVCI key. Verify with msinfo32 (look for "Virtualization-based security: Running").'
+}
+
+function Invoke-Network {
+    Write-Step 'Network protocol hardening (SMB / NTLM / IPv6-transition / TCP-IP)'
+
+    # --- SMBv1 removal (client + server) ---
+    if ($PSCmdlet.ShouldProcess('SMB1Protocol optional feature', 'disable')) {
+        try {
+            $f = Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -ErrorAction Stop
+            if ($f.State -eq 'Enabled') {
+                Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart -ErrorAction Stop | Out-Null
+                Write-Log -Level CHANGE -Message 'SMB1Protocol feature disabled (reboot to complete).'
+                $Script:Counters.Changed++; $Script:RebootNeeded = $true
+            } else { Write-Log -Level SKIP -Message 'SMB1Protocol already disabled.'; $Script:Counters.Skipped++ }
+        } catch { Write-Log -Level WARN -Message ("SMB1 feature change skipped: {0}" -f $_.Exception.Message) }
+    }
+    if (Get-Command Set-SmbServerConfiguration -ErrorAction SilentlyContinue) {
+        if ($PSCmdlet.ShouldProcess('SMB server/client config', 'harden')) {
+            try {
+                Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force -ErrorAction Stop
+                Set-SmbServerConfiguration -RequireSecuritySignature $true -EnableSecuritySignature $true -Force -ErrorAction Stop
+                Set-SmbClientConfiguration -RequireSecuritySignature $true -EnableSecuritySignature $true -Force -ErrorAction Stop
+                Set-SmbClientConfiguration -EnableInsecureGuestLogons $false -Force -ErrorAction Stop
+                Write-Log -Level CHANGE -Message 'SMB: v1 off, signing required (server+client), insecure guest logons off.'
+                $Script:Counters.Changed++
+            } catch { Write-Log -Level WARN -Message ("SMB config partial/failed: {0}" -f $_.Exception.Message) }
+        }
+    }
+    # Belt-and-suspenders policy/registry equivalents
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'; Name = 'SMB1'; Value = 0; Reboot = $true }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'; Name = 'RequireSecuritySignature'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'; Name = 'RequireSecuritySignature'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters'; Name = 'AllowInsecureGuestAuth'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation'; Name = 'AllowInsecureGuestAuth'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\mrxsmb10'; Name = 'Start'; Value = 4; Note = 'Disable SMB1 mini-redirector'; Reboot = $true }
+    )
+
+    # --- Restrict NTLM (audit-first, non-breaking) ---
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa\MSV1_0'; Name = 'RestrictSendingNTLMTraffic'; Value = 1; Note = '1=Audit all outgoing NTLM (review before setting 2=Deny)' }
+    )
+    Add-Recommendation 'Outgoing NTLM set to AUDIT. Review "Operational" logs under Microsoft-Windows-NTLM, then consider RestrictSendingNTLMTraffic = 2 (Deny all) if nothing legitimate breaks.'
+
+    # --- IPv6 transition technologies (rarely used, common attack vector) ---
+    Invoke-Native -File 'netsh.exe' -Arguments @('interface', 'teredo', 'set', 'state', 'disabled') -Label 'Disable Teredo'
+    Invoke-Native -File 'netsh.exe' -Arguments @('interface', '6to4',   'set', 'state', 'disabled') -Label 'Disable 6to4'
+    Invoke-Native -File 'netsh.exe' -Arguments @('interface', 'isatap', 'set', 'state', 'disabled') -Label 'Disable ISATAP'
+
+    # --- TCP/IP stack hardening ---
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'DisableIPSourceRouting'; Value = 2; Note = 'Drop source-routed packets (IPv4)' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters'; Name = 'DisableIPSourceRouting'; Value = 2; Note = 'Drop source-routed packets (IPv6)' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'EnableICMPRedirect'; Value = 0; Note = 'Ignore ICMP redirects' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'TcpMaxDataRetransmissions'; Value = 3 }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters'; Name = 'KeepAliveTime'; Value = 300000 }
+    )
+
+    # --- Aggressive name-resolution hardening (gated) ---
+    if ($AggressiveNetwork) {
+        Set-RegSet @(
+            [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'; Name = 'EnableMulticast'; Value = 0; Note = 'Disable LLMNR' }
+        )
+        # NetBIOS over TCP/IP -> Disabled (NetbiosOptions=2) on every interface
+        $ifRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
+        if (Test-Path $ifRoot) {
+            Get-ChildItem $ifRoot | Where-Object { $_.PSChildName -like 'Tcpip_*' } | ForEach-Object {
+                Set-RegValue -Path $_.PSPath -Name 'NetbiosOptions' -Value 2 -Type DWord -Note 'Disable NetBIOS over TCP/IP'
+            }
+        }
+        # mDNS (Bonjour-style multicast DNS) is spoofable the same way LLMNR/NetBIOS are.
+        Set-RegSet @(
+            [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'; Name = 'EnableMDNS'; Value = 0; Note = 'Disable multicast DNS (mDNS)' }
+        )
+        Add-Recommendation 'LLMNR + NetBIOS-over-TCP/IP + mDNS disabled. If local-name resolution, network printers, AirPlay/Chromecast-style discovery, or a captive portal break, re-enable EnableMulticast / NetbiosOptions / EnableMDNS.'
+    } else {
+        Write-Log -Level SKIP -Message 'LLMNR/NetBIOS/mDNS hardening skipped (-AggressiveNetwork to enable).'
+    }
+    Add-Recommendation 'WPAD auto-proxy was NOT forcibly disabled because you use proxy/VPN tooling. If you do not rely on auto-proxy discovery, consider disabling the WinHTTP Web Proxy Auto-Discovery service.'
+}
+
+function Invoke-Firewall {
+    Write-Step ('Windows Defender Firewall (Domain/Private/Public){0}' -f ($(if ($RestrictOutboundFirewall) { ' + outbound restriction on Public' } else { '' })))
+
+    if (-not (Get-Command Set-NetFirewallProfile -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'NetSecurity module unavailable; falling back to netsh for firewall configuration.'
+        if ($PSCmdlet.ShouldProcess('Windows Defender Firewall (netsh fallback)', 'configure')) {
+            foreach ($p in 'domain', 'private', 'public') {
+                Invoke-Native -File 'netsh.exe' -Arguments @('advfirewall', 'set', $p, 'state', 'on') -Label "netsh: enable $p firewall" | Out-Null
+            }
+            Invoke-Native -File 'netsh.exe' -Arguments @('advfirewall', 'set', 'allprofiles', 'firewallpolicy', 'blockinbound,allowoutbound') -Label 'netsh: default inbound-block/outbound-allow policy' | Out-Null
+        }
+        return
+    }
+
+    if (-not $PSCmdlet.ShouldProcess('Windows Defender Firewall (all profiles)', 'configure')) {
+        Write-Log -Level SKIP -Message 'WhatIf: firewall profile settings not applied.'; return
+    }
+
+    try {
+        $before = Get-NetFirewallProfile -All -ErrorAction Stop |
+            Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, LogBlocked, LogFileName, LogMaxSizeKilobytes
+
+        # Baseline: firewall on everywhere, default-deny inbound, default-allow outbound (won't break normal
+        # client traffic), unicast replies to broadcast/multicast probes suppressed (reduces host fingerprinting).
+        Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True `
+            -DefaultInboundAction Block -DefaultOutboundAction Allow `
+            -NotifyOnListen True -AllowUnicastResponseToMulticast False -ErrorAction Stop
+
+        # Logging: dropped connections always (small, high-signal for intrusion attempts); allowed connections
+        # left off by default (very noisy) — flip -LogAllowed True per profile if you want a full audit trail.
+        $logDir = Join-Path $env:SystemRoot 'System32\LogFiles\Firewall'
+        if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+        foreach ($profileName in 'Domain', 'Private', 'Public') {
+            $logFile = Join-Path $logDir "pfirewall-$($profileName.ToLower()).log"
+            Set-NetFirewallProfile -Profile $profileName -LogFileName $logFile -LogMaxSizeKilobytes 16384 `
+                -LogBlocked True -LogAllowed False -LogIgnored True -ErrorAction Stop
+        }
+
+        $Script:ChangeLog.Add([pscustomobject]@{
+            Type = 'Firewall'; Name = 'Profiles'; OldValue = ($before | ConvertTo-Json -Compress -Depth 4)
+            NewValue = 'Enabled,InboundBlock,OutboundAllow,LoggingOn'
+        }) | Out-Null
+        Write-Log -Level CHANGE -Message 'Firewall enabled on all profiles; default inbound=Block, outbound=Allow; dropped-packet logging on (16 MB/profile).'
+        $Script:Counters.Changed++
+    } catch {
+        Write-Log -Level ERROR -Message ("Firewall profile configuration failed: {0}" -f $_.Exception.Message)
+        $Script:Counters.Failed++
+    }
+
+    # Optional, gated: block outbound by default on the Public profile only (e.g. laptops on open/hotel wifi).
+    # OFF by default — a wrong allow-list breaks apps silently. Domain/Private are never touched by this switch.
+    if ($RestrictOutboundFirewall) {
+        if ($PSCmdlet.ShouldProcess('Public firewall profile', 'set DefaultOutboundAction Block')) {
+            try {
+                Set-NetFirewallProfile -Profile Public -DefaultOutboundAction Block -ErrorAction Stop
+                Write-Log -Level CHANGE -Message 'Public profile: DefaultOutboundAction = Block.'
+                $Script:Counters.Changed++
+                Add-Recommendation 'Public-profile outbound is now BLOCKED by default. Apps used on that network (browsers, VPN clients, update services) may need an explicit Allow rule the first time — expect prompts, or add New-NetFirewallRule entries manually. Revert with Set-NetFirewallProfile -Profile Public -DefaultOutboundAction Allow.'
+            } catch {
+                Write-Log -Level ERROR -Message ("Public outbound restriction failed: {0}" -f $_.Exception.Message)
+                $Script:Counters.Failed++
+            }
+        }
+    } else {
+        Write-Log -Level SKIP -Message 'Outbound left Allow on all profiles (-RestrictOutboundFirewall to block outbound on Public).'
+    }
+
+    # Audit-only: flag existing enabled inbound-Allow rules on classically risky ports scoped to the Public
+    # profile. Nothing is changed here — this just surfaces exposure that predates this script's run.
+    try {
+        $riskyPorts = @{ '21' = 'FTP'; '23' = 'Telnet'; '135' = 'RPC'; '139' = 'NetBIOS'; '445' = 'SMB'; '3389' = 'RDP'; '5985' = 'WinRM-HTTP'; '5986' = 'WinRM-HTTPS' }
+        $rules = Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop |
+            Where-Object { "$($_.Profile)" -match 'Public|Any' }
+        $flagged = New-Object System.Collections.Generic.List[string]
+        foreach ($r in $rules) {
+            $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+            if (-not $pf) { continue }
+            foreach ($port in $pf.LocalPort) {
+                if (($port -match '^\d+$') -and $riskyPorts.ContainsKey($port)) {
+                    $flagged.Add(("{0} (port {1}/{2})" -f $r.DisplayName, $port, $riskyPorts[$port]))
+                }
+            }
+        }
+        if ($flagged.Count -gt 0) {
+            Add-Recommendation ("{0} inbound-allow firewall rule(s) expose classically risky ports on the Public profile: {1}. Review and disable/scope any you do not need." -f $flagged.Count, ($flagged -join '; '))
+        }
+    } catch {
+        Write-Log -Level WARN -Message ("Firewall rule audit skipped: {0}" -f $_.Exception.Message)
+    }
+}
+
+function Invoke-Schannel {
+    Write-Step 'Schannel / TLS protocol + cipher hardening'
+    $proto = 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols'
+    # Disable legacy protocols (client + server)
+    foreach ($pr in 'SSL 2.0', 'SSL 3.0', 'TLS 1.0', 'TLS 1.1') {
+        foreach ($role in 'Client', 'Server') {
+            Set-RegValueRaw -KeyPath "$proto\$pr\$role" -Name 'Enabled' -Type 'REG_DWORD' -Data '0' -Note "$pr $role off"
+            Set-RegValueRaw -KeyPath "$proto\$pr\$role" -Name 'DisabledByDefault' -Type 'REG_DWORD' -Data '1'
+        }
+    }
+    # Enable modern protocols
+    foreach ($pr in 'TLS 1.2', 'TLS 1.3') {
+        foreach ($role in 'Client', 'Server') {
+            Set-RegValueRaw -KeyPath "$proto\$pr\$role" -Name 'Enabled' -Type 'REG_DWORD' -Data '4294967295' -Note "$pr $role on"
+            Set-RegValueRaw -KeyPath "$proto\$pr\$role" -Name 'DisabledByDefault' -Type 'REG_DWORD' -Data '0'
+        }
+    }
+    # Disable weak ciphers (names contain '/', so reg.exe is required)
+    $ciphers = 'SCHANNEL\Ciphers'
+    foreach ($c in 'RC4 40/128', 'RC4 56/128', 'RC4 64/128', 'RC4 128/128', 'DES 56/56', 'RC2 40/128', 'RC2 56/128', 'RC2 128/128', 'NULL', 'Triple DES 168') {
+        Set-RegValueRaw -KeyPath "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\$ciphers\$c" -Name 'Enabled' -Type 'REG_DWORD' -Data '0' -Note "Disable cipher: $c"
+    }
+    # Disable weak hash, set DH minimum
+    Set-RegValueRaw -KeyPath 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Hashes\MD5' -Name 'Enabled' -Type 'REG_DWORD' -Data '0' -Note 'Disable MD5 hashing'
+    Set-RegValueRaw -KeyPath 'HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\KeyExchangeAlgorithms\Diffie-Hellman' -Name 'ServerMinKeyBitLength' -Type 'REG_DWORD' -Data '2048' -Note 'DH >= 2048-bit'
+    # Force .NET to negotiate strong crypto / system TLS
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319'; Name = 'SchUseStrongCrypto'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319'; Name = 'SystemDefaultTlsVersions'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319'; Name = 'SchUseStrongCrypto'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319'; Name = 'SystemDefaultTlsVersions'; Value = 1 }
+    )
+    Add-Recommendation 'TLS 1.0/1.1 are now disabled. If a legacy internal site or old appliance becomes unreachable, that is the likely cause — re-enable selectively.'
+    $Script:RebootNeeded = $true
+}
+
+function Invoke-PowerShellLog {
+    Write-Step 'PowerShell logging (script-block / module / transcription)'
+    $tr = Join-Path $env:ProgramData 'PSTranscripts'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging'; Name = 'EnableScriptBlockLogging'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging'; Name = 'EnableModuleLogging'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging\ModuleNames'; Name = '*'; Value = '*'; Type = 'String' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription'; Name = 'EnableTranscripting'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription'; Name = 'EnableInvocationHeader'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription'; Name = 'OutputDirectory'; Value = $tr; Type = 'String' }
+    )
+    if (-not (Test-Path $tr) -and -not $WhatIfPreference) { New-Item -ItemType Directory -Path $tr -Force | Out-Null }
+
+    if ($DisablePowerShellV2) {
+        foreach ($feat in 'MicrosoftWindowsPowerShellV2Root', 'MicrosoftWindowsPowerShellV2') {
+            if ($PSCmdlet.ShouldProcess($feat, 'disable PSv2 feature')) {
+                try {
+                    $f = Get-WindowsOptionalFeature -Online -FeatureName $feat -ErrorAction Stop
+                    if ($f.State -eq 'Enabled') {
+                        Disable-WindowsOptionalFeature -Online -FeatureName $feat -NoRestart -ErrorAction Stop | Out-Null
+                        Write-Log -Level CHANGE -Message ("PowerShell v2 feature '{0}' disabled." -f $feat); $Script:Counters.Changed++; $Script:RebootNeeded = $true
+                    } else { Write-Log -Level SKIP -Message ("'{0}' already disabled." -f $feat) }
+                } catch { Write-Log -Level WARN -Message ("PSv2 disable skipped for {0}: {1}" -f $feat, $_.Exception.Message) }
+            }
+        }
+    } else {
+        Add-Recommendation 'PowerShell 2.0 engine still present (-DisablePowerShellV2 to remove). PSv2 can be used to bypass script-block logging.'
+    }
+}
+
+function Invoke-Execution {
+    Write-Step 'Execution surface (WSH / AutoRun / AutoPlay / Office macros)'
+    # AutoRun / AutoPlay
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoDriveTypeAutoRun'; Value = 255; Note = 'Disable autorun on all drive types' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoAutorun'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'; Name = 'NoAutoplayfornonVolume'; Value = 1; Note = 'No autoplay for MTP/cameras' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer'; Name = 'NoAutorunInDefaultPrograms'; Value = 1 }
+    )
+    # Windows Script Host (gated)
+    if ($DisableWSH) {
+        Set-RegSet @(
+            [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows Script Host\Settings'; Name = 'Enabled'; Value = 0; Note = 'Disable WSH (.vbs/.js)' }
+        )
+        Add-Recommendation 'Windows Script Host disabled. Any legitimate .vbs/.js automation (incl. some installers/login scripts) will fail until re-enabled.'
+    } else {
+        Write-Log -Level SKIP -Message 'WSH left enabled (-DisableWSH to disable).'
+    }
+    # Office macro hardening (only if an Office install is detected)
+    $officeVers = @('16.0', '15.0')  # 2016/2019/2021/365 = 16.0 ; 2013 = 15.0
+    $apps = 'Word', 'Excel', 'PowerPoint', 'Outlook', 'Access', 'Publisher', 'Visio'
+    $foundOffice = $false
+    foreach ($v in $officeVers) {
+        if (Test-Path "HKCU:\Software\Microsoft\Office\$v" -ErrorAction SilentlyContinue) {
+            $foundOffice = $true
+            foreach ($app in $apps) {
+                $sec = "HKCU:\Software\Policies\Microsoft\Office\$v\$($app.ToLower())\security"
+                Set-RegSet @(
+                    [pscustomobject]@{ Path = $sec; Name = 'VBAWarnings'; Value = 4; Note = "${app}: disable all macros without notification" }
+                    [pscustomobject]@{ Path = $sec; Name = 'blockcontentexecutionfrominternet'; Value = 1; Note = "${app}: block macros from the internet (MOTW)" }
+                )
+            }
+        }
+    }
+    if ($foundOffice) {
+        Add-Recommendation 'Office macro policy applied to the current user (HKCU). Re-run per user account, or deploy via HKLM Office GPO, to cover all profiles.'
+    } else {
+        Write-Log -Level INFO -Message 'No Microsoft Office install detected; macro hardening skipped.'
+    }
+}
+
+function Invoke-RemoteAccess {
+    Write-Step 'Remote access hardening (RDP / Remote Assistance / WinRM)'
+    $ts  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    $rdp = "$ts\WinStations\RDP-Tcp"
+    # Remote Assistance off (common abuse vector)
+    Set-RegValue -Path "$ts" -Name 'fAllowToGetHelp' -Value 0 -Note 'Disable Remote Assistance'
+    if ($DisableRDP) {
+        Set-RegValue -Path "$ts" -Name 'fDenyTSConnections' -Value 1 -Note 'Disable inbound RDP'
+        Disable-ServiceSafe -Name 'TermService' -Reason 'RDP disabled by request'
+        Add-Recommendation 'RDP fully disabled. Remove fDenyTSConnections / re-enable TermService to restore.'
+    } else {
+        Set-RegSet @(
+            [pscustomobject]@{ Path = $rdp; Name = 'UserAuthentication'; Value = 1; Note = 'Require Network Level Authentication' }
+            [pscustomobject]@{ Path = $rdp; Name = 'SecurityLayer'; Value = 2; Note = 'TLS' }
+            [pscustomobject]@{ Path = $rdp; Name = 'MinEncryptionLevel'; Value = 3; Note = 'High encryption' }
+            [pscustomobject]@{ Path = $rdp; Name = 'fDisableClip'; Value = 1; Note = 'Disable clipboard redirection' }
+            [pscustomobject]@{ Path = $rdp; Name = 'fDisableCdm'; Value = 1; Note = 'Disable drive redirection' }
+            [pscustomobject]@{ Path = $ts;  Name = 'MaxIdleTime'; Value = 900000; Note = 'Idle disconnect 15 min' }
+            [pscustomobject]@{ Path = $ts;  Name = 'MaxDisconnectionTime'; Value = 60000; Note = 'End disconnected sessions' }
+        )
+        Add-Recommendation 'RDP hardened (NLA + TLS + High encryption) but still enabled. If you do not use RDP, re-run with -DisableRDP.'
+    }
+
+    # --- WinRM / PowerShell Remoting ---
+    # Pure policy hardening applied regardless of whether WinRM is currently running: no functional impact
+    # while it's off, and it's already in place the day someone turns it on (by accident or via GPO drift).
+    $winrmSvc = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service'
+    $winrmCli = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WinRM\Client'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $winrmSvc; Name = 'AllowBasic'; Value = 0; Note = 'WinRM service: no Basic auth' }
+        [pscustomobject]@{ Path = $winrmSvc; Name = 'AllowUnencryptedTraffic'; Value = 0; Note = 'WinRM service: require encryption' }
+        [pscustomobject]@{ Path = $winrmSvc; Name = 'DisableRunAs'; Value = 1; Note = 'Block stored RunAs credentials over WinRM' }
+        [pscustomobject]@{ Path = $winrmCli; Name = 'AllowBasic'; Value = 0; Note = 'WinRM client: no Basic auth' }
+        [pscustomobject]@{ Path = $winrmCli; Name = 'AllowUnencryptedTraffic'; Value = 0; Note = 'WinRM client: require encryption' }
+        [pscustomobject]@{ Path = $winrmCli; Name = 'AllowDigest'; Value = 0; Note = 'WinRM client: no Digest auth' }
+    )
+    $wsvc = Get-Service -Name WinRM -ErrorAction SilentlyContinue
+    if ($wsvc -and $wsvc.Status -eq 'Running') {
+        Write-Log -Level INFO -Message 'WinRM service is currently running.'
+        Add-Recommendation 'WinRM is running. If you do not use PowerShell Remoting/Ansible/RMM tooling from a management host, disable it (Disable-PSRemoting -Force; Stop-Service WinRM; Set-Service WinRM -StartupType Disabled). If you do use it, scope the WinRM firewall rules to your management subnet instead of Any.'
+    } else {
+        Write-Log -Level SKIP -Message 'WinRM service not running; policy hardening applied pre-emptively.'
+    }
+}
+
+function Invoke-AccountPolicy {
+    Write-Step 'Account & password policy (secedit)'
+    if (-not $PSCmdlet.ShouldProcess('Password & lockout policy', 'apply via secedit')) {
+        Write-Log -Level SKIP -Message 'WhatIf: account policy not applied.'; return
+    }
+    $tmp = Join-Path $env:TEMP ("sec_{0}" -f $Script:Stamp)
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    $cur = Join-Path $tmp 'current.inf'
+    & secedit.exe /export /cfg "$cur" /quiet *> $null
+    Copy-Item $cur (Join-Path $Script:LogDir 'secpol-before.inf') -ErrorAction SilentlyContinue
+
+    $inf = Join-Path $tmp 'harden.inf'
+    $content = @'
+[Unicode]
+Unicode=yes
+[System Access]
+MinimumPasswordLength = 14
+PasswordComplexity = 1
+PasswordHistorySize = 24
+MaximumPasswordAge = 365
+MinimumPasswordAge = 1
+ClearTextPassword = 0
+LockoutBadCount = 10
+ResetLockoutCount = 15
+LockoutDuration = 15
+AllowAdministratorLockout = 1
+EnableGuestAccount = 0
+[Version]
+signature="$CHICAGO$"
+Revision=1
+'@
+    Set-Content -LiteralPath $inf -Value $content -Encoding Unicode
+    $sdb = Join-Path $tmp 'harden.sdb'
+    $ok = Invoke-Native -File 'secedit.exe' -Arguments @('/configure', '/db', $sdb, '/cfg', $inf, '/areas', 'SECURITYPOLICY', '/quiet') -Label 'secedit configure SECURITYPOLICY'
+    if ($ok) {
+        $Script:ChangeLog.Add([pscustomobject]@{ Type = 'SecEdit'; Name = 'SECURITYPOLICY'; NewValue = 'pwlen14,complexity,history24,lockout10/15/15,guestOff'; Note = 'before-image: secpol-before.inf' }) | Out-Null
+        Write-Log -Level CHANGE -Message 'Password + lockout policy applied; Guest account disabled.'
+        $Script:Counters.Changed++
+    }
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Add-Recommendation 'Built-in Administrator account was NOT renamed/disabled automatically (can break automation that targets it by name). Consider disabling it if a separate admin account exists.'
+}
+
+function Invoke-LocalAccounts {
+    Write-Step 'Local accounts audit (Administrators membership, Guest, stale passwords)'
+    if (-not (Get-Command Get-LocalUser -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'Local-account cmdlets unavailable on this build; skipping audit.'
+        return
+    }
+
+    try {
+        $admins = Get-LocalGroupMember -Group 'Administrators' -ErrorAction Stop
+        Write-Log -Level INFO -Message ("Local Administrators group members: {0}" -f (($admins | ForEach-Object { $_.Name }) -join ', '))
+        if ($admins.Count -gt 2) {
+            Add-Recommendation ("{0} members in the local Administrators group. Review and remove any that do not need standing admin rights." -f $admins.Count)
+        }
+    } catch { Write-Log -Level WARN -Message ("Could not enumerate Administrators group: {0}" -f $_.Exception.Message) }
+
+    try {
+        $guest = Get-LocalUser -Name 'Guest' -ErrorAction Stop
+        if ($guest.Enabled) {
+            Write-Log -Level WARN -Message 'Guest account is ENABLED.'
+            Add-Recommendation 'The built-in Guest account is enabled. Run Disable-LocalUser -Name Guest unless something you rely on genuinely needs it.'
+        } else {
+            Write-Log -Level OK -Message 'Guest account confirmed disabled.'
+        }
+    } catch {}
+
+    try {
+        $stale = Get-LocalUser -ErrorAction Stop |
+            Where-Object { $_.Enabled -and $_.PasswordNeverExpires -and $_.Name -notin @('DefaultAccount', 'WDAGUtilityAccount', 'Guest') }
+        foreach ($u in $stale) {
+            Add-Recommendation ("Local account '{0}' is enabled with a non-expiring password. Confirm this is intentional (e.g. a service account) or give it an expiry." -f $u.Name)
+        }
+    } catch { Write-Log -Level WARN -Message ("Could not enumerate local users: {0}" -f $_.Exception.Message) }
+
+    # Smart App Control (app/driver reputation enforcement) — audit only. Unlike most settings here it
+    # cannot be turned back on from an Off state without a clean install/reset, so we only report it.
+    try {
+        $sac = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name 'VerifiedAndReputablePolicyState' -ErrorAction Stop
+        $state = switch ($sac.VerifiedAndReputablePolicyState) { 1 { 'On (Enforced)' } 2 { 'Evaluation' } default { 'Off' } }
+        Write-Log -Level INFO -Message ("Smart App Control: {0}" -f $state)
+        if ($state -eq 'Off') {
+            Add-Recommendation 'Smart App Control is Off and can only be re-enabled via a clean install/reset of Windows 11 — worth turning on before installing software on a fresh machine, since it blocks unsigned/low-reputation apps and drivers by default.'
+        }
+    } catch { Write-Log -Level INFO -Message 'Smart App Control state not present on this build.' }
+
+    # Secure Boot + TPM — audit only; these are firmware-level and cannot be toggled from the OS.
+    try {
+        if (Get-Command Confirm-SecureBootUEFI -ErrorAction SilentlyContinue) {
+            $sb = Confirm-SecureBootUEFI -ErrorAction Stop
+            if ($sb) { Write-Log -Level OK -Message 'Secure Boot: Enabled.' }
+            else {
+                Write-Log -Level WARN -Message 'Secure Boot: Disabled.'
+                Add-Recommendation 'Secure Boot is disabled. Enable it in UEFI firmware settings — required for VBS/Credential Guard/HVCI and blocks unsigned boot-path malware (bootkits).'
+            }
+        }
+    } catch { Write-Log -Level INFO -Message 'Secure Boot state could not be determined (legacy BIOS, or unsupported in this context).' }
+    try {
+        if (Get-Command Get-Tpm -ErrorAction SilentlyContinue) {
+            $tpm = Get-Tpm -ErrorAction Stop
+            Write-Log -Level INFO -Message ("TPM present: {0} | Ready: {1}" -f $tpm.TpmPresent, $tpm.TpmReady)
+            if (-not $tpm.TpmPresent -or -not $tpm.TpmReady) {
+                Add-Recommendation 'No ready TPM 2.0 detected. BitLocker, Credential Guard, and Windows Hello for Business all depend on it — check that firmware TPM (fTPM/PTT) is enabled in UEFI.'
+            }
+        }
+    } catch { Write-Log -Level INFO -Message 'TPM state could not be determined.' }
+}
+
+function Invoke-AuditPolicy {
+    Write-Step 'Advanced audit policy + event-log sizing'
+    # High-value subcategories, audited for BOTH success and failure (thorough baseline; logs are sized up below).
+    # Aligned with CIS / Microsoft baseline recommendations. Expert users can trim noisy categories if needed.
+    $subcategories = @(
+        'Credential Validation', 'Kerberos Authentication Service', 'Kerberos Service Ticket Operations',
+        'Logon', 'Logoff', 'Account Lockout', 'Special Logon', 'Other Logon/Logoff Events',
+        'User Account Management', 'Security Group Management', 'Computer Account Management', 'Group Membership',
+        'Process Creation', 'Process Termination',
+        'Sensitive Privilege Use',
+        'Security State Change', 'Security System Extension', 'System Integrity', 'IPsec Driver',
+        'Audit Policy Change', 'Authentication Policy Change', 'Authorization Policy Change', 'MPSSVC Rule-Level Policy Change',
+        'Removable Storage', 'File Share', 'Detailed File Share', 'Other Object Access Events'
+    )
+    foreach ($sc in $subcategories) {
+        if ($WhatIfPreference) {
+            Invoke-Native -File 'auditpol.exe' -Arguments @('/set', "/subcategory:$sc", '/success:enable', '/failure:enable') -Label ("auditpol: {0}" -f $sc) | Out-Null
+            continue
+        }
+        $current = Get-AuditSubcategoryState -Subcategory $sc
+        if ($current -eq 'Success and Failure') {
+            Write-Log -Level SKIP -Message ("auditpol '{0}' already Success and Failure." -f $sc)
+            $Script:Counters.Skipped++
+            continue
+        }
+        $ok = Invoke-Native -File 'auditpol.exe' -Arguments @('/set', "/subcategory:$sc", '/success:enable', '/failure:enable') -Label ("auditpol: {0}" -f $sc)
+        if ($ok) {
+            $Script:ChangeLog.Add([pscustomobject]@{ Type = 'AuditPolicy'; Name = $sc; OldValue = $current; NewValue = 'Success and Failure' }) | Out-Null
+            Write-Log -Level CHANGE -Message ("auditpol '{0}': {1} -> Success and Failure" -f $sc, ($(if ($current) { $current } else { 'unknown' })))
+            $Script:Counters.Changed++
+        }
+    }
+    # Capture full command lines in 4688 process-creation events
+    Set-RegValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System\Audit' -Name 'ProcessCreationIncludeCmdLine_Enabled' -Value 1 -Note 'Log command line in 4688'
+    # Force advanced (subcategory) audit policy to win over legacy categories
+    Set-RegValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -Name 'SCENoApplyLegacyAuditPolicy' -Value 1 -Note 'Use subcategory audit policy'
+    # Increase event-log sizes (bytes)
+    $logs = @{ 'Security' = 1073741824; 'Application' = 268435456; 'System' = 268435456; 'Windows PowerShell' = 268435456; 'Microsoft-Windows-PowerShell/Operational' = 268435456 }
+    foreach ($l in $logs.Keys) {
+        $target = $logs[$l]
+        if ($WhatIfPreference) {
+            Invoke-Native -File 'wevtutil.exe' -Arguments @('sl', $l, "/ms:$target") -Label ("Resize log '{0}' -> {1} bytes" -f $l, $target) | Out-Null
+            continue
+        }
+        $currentSize = Get-EventLogMaxSize -LogName $l
+        if ($null -ne $currentSize -and $currentSize -ge $target) {
+            Write-Log -Level SKIP -Message ("Log '{0}' already >= {1} bytes (current: {2})." -f $l, $target, $currentSize)
+            $Script:Counters.Skipped++
+            continue
+        }
+        $ok = Invoke-Native -File 'wevtutil.exe' -Arguments @('sl', $l, "/ms:$target") -Label ("Resize log '{0}' -> {1} bytes" -f $l, $target)
+        if ($ok) {
+            $Script:ChangeLog.Add([pscustomobject]@{ Type = 'EventLogSize'; Name = $l; OldValue = $currentSize; NewValue = $target }) | Out-Null
+            Write-Log -Level CHANGE -Message ("Log '{0}' max size: {1} -> {2} bytes" -f $l, ($(if ($currentSize) { $currentSize } else { 'unknown' })), $target)
+            $Script:Counters.Changed++
+        }
+    }
+    Write-Log -Level INFO -Message 'Advanced audit policy + command-line logging + log sizing pass complete.'
+}
+
+function Invoke-Services {
+    Write-Step 'Risky-service lockdown'
+    $svc = [ordered]@{
+        'RemoteRegistry' = 'Remote registry editing'
+        'SSDPSRV'        = 'SSDP discovery (UPnP)'
+        'upnphost'       = 'UPnP device host'
+        'WMPNetworkSvc'  = 'Windows Media Player network sharing'
+        'Fax'            = 'Fax service'
+        'lltdio'         = 'Link-Layer Topology Discovery I/O'
+        'RasAuto'        = 'Remote Access Auto Connection Manager'
+        'RemoteAccess'   = 'Routing and Remote Access'
+        'SharedAccess'   = 'Internet Connection Sharing'
+        'RetailDemo'     = 'Retail demo service'
+    }
+    foreach ($s in $svc.Keys) { Disable-ServiceSafe -Name $s -Reason $svc[$s] }
+    Add-Recommendation 'Review the disabled-services list in the change log; re-enable any you actually use (e.g., SSDP/UPnP for some media casting).'
+}
+
+function Invoke-PrintSpooler {
+    Write-Step 'Print Spooler / PrintNightmare mitigations'
+    $pp = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers\PointAndPrint'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $pp; Name = 'RestrictDriverInstallationToAdministrators'; Value = 1; Note = 'Only admins install printer drivers' }
+        [pscustomobject]@{ Path = $pp; Name = 'NoWarningNoElevationOnInstall'; Value = 0 }
+        [pscustomobject]@{ Path = $pp; Name = 'UpdatePromptSettings'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers'; Name = 'RegisterSpoolerRemoteRpcEndPoint'; Value = 2; Note = 'Disable inbound remote printing'; Reboot = $true }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Printers'; Name = 'RpcAuthnLevelPrivacyEnabled'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Print'; Name = 'RpcAuthnLevelPrivacyEnabled'; Value = 1 }
+    )
+    Add-Recommendation 'If this machine never shares printers, consider disabling the Print Spooler service entirely (Stop-Service Spooler; Set-Service Spooler -StartupType Disabled).'
+}
+
+function Invoke-RemovableMedia {
+    Write-Step 'Removable storage controls'
+    if (-not $HardenRemovableStorage) { Write-Log -Level SKIP -Message 'Removable-media restrictions skipped (-HardenRemovableStorage to enable).'; return }
+    $rs = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\RemovableStorageDevices\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $rs; Name = 'Deny_Execute'; Value = 1; Note = 'Deny execute on removable disks' }
+        [pscustomobject]@{ Path = $rs; Name = 'Deny_Write'; Value = 1; Note = 'Deny write on removable disks' }
+    )
+    Add-Recommendation 'Removable-disk execute/write is now denied. Set Deny_Write = 0 to allow writing while still blocking execution, or remove the keys to revert.'
+}
+
+function Invoke-KernelDriver {
+    Write-Step 'Vulnerable-driver blocklist + kernel protections'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config'; Name = 'VulnerableDriverBlocklistEnable'; Value = 1; Note = 'MS recommended driver blocklist'; Reboot = $true }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name = 'ProtectionMode'; Value = 1; Note = 'Strengthen default object permissions' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel'; Name = 'DisableExceptionChainValidation'; Value = 0; Note = 'Keep SEHOP-style validation' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'; Name = 'FeatureSettingsOverride'; Value = 0; Note = 'Enable speculative-execution mitigations' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'; Name = 'FeatureSettingsOverrideMask'; Value = 3 }
+    )
+    Add-Recommendation 'Kernel DMA Protection is hardware/UEFI-dependent. Verify in msinfo32 ("Kernel DMA Protection: On"); if Off, enable VT-d/IOMMU in firmware.'
+}
+
+function Invoke-InteractiveLogon {
+    Write-Step 'Interactive-logon + cached-credential hardening'
+    $sys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $win = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-RegSet @(
+        [pscustomobject]@{ Path = $sys; Name = 'DontDisplayLastUserName'; Value = 1; Note = 'Hide last signed-in user' }
+        [pscustomobject]@{ Path = $sys; Name = 'DisableCAD'; Value = 0; Note = 'Require Ctrl+Alt+Del' }
+        [pscustomobject]@{ Path = $sys; Name = 'InactivityTimeoutSecs'; Value = 900; Note = 'Lock after 15 min idle' }
+        [pscustomobject]@{ Path = $sys; Name = 'legalnoticecaption'; Value = ''; Type = 'String' }
+        [pscustomobject]@{ Path = $win; Name = 'CachedLogonsCount'; Value = '4'; Type = 'String'; Note = 'Limit cached domain logons' }
+        [pscustomobject]@{ Path = $win; Name = 'ScreenSaverGracePeriod'; Value = '0'; Type = 'String' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'; Name = 'ClearPageFileAtShutdown'; Value = 0; Note = 'Left OFF (slow shutdown); set 1 for high-security' }
+        [pscustomobject]@{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'; Name = 'SafeDllSearchMode'; Value = 1; Note = 'Safe DLL search order' }
+    )
+}
+
+function Invoke-BitLocker {
+    Write-Step 'BitLocker status audit (report only)'
+    if (-not (Get-Command Get-BitLockerVolume -ErrorAction SilentlyContinue)) {
+        Write-Log -Level WARN -Message 'BitLocker cmdlets unavailable; cannot audit.'; return
+    }
+    try {
+        $vols = Get-BitLockerVolume -ErrorAction Stop
+        foreach ($v in $vols) {
+            $msg = "Volume {0}: Protection={1}, Method={2}, %={3}" -f $v.MountPoint, $v.ProtectionStatus, $v.EncryptionMethod, $v.EncryptionPercentage
+            if ($v.ProtectionStatus -ne 'On') { Write-Log -Level WARN -Message $msg; Add-Recommendation ("Volume {0} is NOT BitLocker-protected. Enable with XTS-AES 256 and escrow the recovery key (TPM+PIN recommended)." -f $v.MountPoint) }
+            else { Write-Log -Level OK -Message $msg }
+        }
+    } catch { Write-Log -Level WARN -Message ("BitLocker audit failed: {0}" -f $_.Exception.Message) }
+    Add-Recommendation 'This script does not auto-enable BitLocker (risk of an un-escrowed key). Enable manually and back up the recovery key offline / to your MS account.'
+}
+
+function Invoke-WindowsUpdate {
+    Write-Step 'Windows Update sanity'
+    # Make sure WU is reachable; do NOT disable updates.
+    $svc = Get-Service -Name wuauserv -ErrorAction SilentlyContinue
+    if ($svc -and $svc.StartType -eq 'Disabled') {
+        if ($PSCmdlet.ShouldProcess('wuauserv', 'set Manual')) {
+            try { Set-Service -Name wuauserv -StartupType Manual -ErrorAction Stop; Write-Log -Level CHANGE -Message 'Windows Update service re-enabled (Manual).'; $Script:Counters.Changed++ }
+            catch { Write-Log -Level WARN -Message ("Could not re-enable wuauserv: {0}" -f $_.Exception.Message) }
+        }
+    }
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'NoAutoUpdate'; Value = 0; Note = 'Auto updates ON' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'AUOptions'; Value = 4; Note = 'Auto download + schedule install' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'; Name = 'NoAutoRebootWithLoggedOnUsers'; Value = 1; Note = 'Do not force reboot while signed in' }
+    )
+    Add-Recommendation 'Keep Windows Update enabled. Verify "Receive updates for other Microsoft products" is on in Settings.'
+}
+
+function Invoke-Privacy {
+    Write-Step 'Telemetry / privacy reduction'
+    if (-not $IncludePrivacy) { Write-Log -Level SKIP -Message 'Privacy module skipped (-IncludePrivacy to enable).'; return }
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'AllowTelemetry'; Value = 0; Note = 'Min telemetry (clamps to 1=Required on Pro)' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'; Name = 'DoNotShowFeedbackNotifications'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo'; Name = 'Enabled'; Value = 0; Note = 'Disable advertising ID' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'EnableActivityFeed'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'PublishUserActivities'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System'; Name = 'UploadUserActivities'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableWindowsConsumerFeatures'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent'; Name = 'DisableTailoredExperiencesWithDiagnosticData'; Value = 1 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'AllowCortana'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Search'; Name = 'ConnectedSearchUseWeb'; Value = 0 }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy'; Name = 'LetAppsActivateWithVoiceAboveLock'; Value = 2 }
+    )
+    Add-Recommendation 'On Windows 11 Pro, AllowTelemetry cannot drop below 1 (Required). Full "Security/0" requires Enterprise/Education.'
+}
+
+function Invoke-AIFeatures {
+    Write-Step 'On-device AI data-analysis controls (Recall / Copilot local activity capture)'
+    # Windows Recall (Copilot+ PCs, 24H2+) periodically screenshots the desktop and OCRs/embeds it into a
+    # local semantic-search database. Even encrypted-at-rest, that database is a single high-value target
+    # for anyone who reaches the logged-on user's unlocked session, so this is treated as a security
+    # control rather than a purely privacy one and is ON by default (use -Skip AIFeatures to leave it alone).
+    Set-RegSet @(
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableAIDataAnalysis'; Value = 1; Note = 'Disable Recall snapshotting / local semantic index' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'AllowRecallEnablement'; Value = 0; Note = 'Prevent Recall from being turned back on via Settings' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI'; Name = 'DisableClickToDo'; Value = 1; Note = 'Disable Click to Do on-screen AI actions' }
+        [pscustomobject]@{ Path = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot'; Name = 'TurnOffWindowsCopilot'; Value = 1; Note = 'Disable Copilot in Windows' }
+    )
+    Add-Recommendation 'If this is a Copilot+ PC and Recall was already enabled/used before this run, its existing snapshot database is not deleted by this script. Go to Settings > Privacy & security > Recall & snapshots to turn it off and delete existing snapshots if you do not want that history retained.'
+}
+
+# ====================================================================================================
+#  ORCHESTRATION + REPORTING
+# ====================================================================================================
+
+function Write-Banner {
+    param([pscustomobject]$HostInfo)
+    $bar = '=' * 92
+    Write-Host ''
+    Write-Host $bar -ForegroundColor Cyan
+    Write-Host '   WINDOWS 11 SECURITY HARDENING' -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor Cyan
+    ('{0,-14}: {1}'              -f 'Computer',   $HostInfo.Computer)                                | Write-Host
+    ('{0,-14}: {1} (build {2})'  -f 'OS',         $HostInfo.Caption,  $HostInfo.Build)               | Write-Host
+    ('{0,-14}: {1}'              -f 'Edition',     $HostInfo.Edition)                                 | Write-Host
+    ('{0,-14}: {1} {2}'          -f 'PowerShell',  $HostInfo.PSEdition, $HostInfo.PSVersion)          | Write-Host
+    ('{0,-14}: {1}'              -f 'ASR mode',    $ASRMode)                                          | Write-Host
+    ('{0,-14}: {1}'              -f 'CFA mode',     $ControlledFolderAccess)                          | Write-Host
+    $opt = @()
+    if ($EnableVBS)               { $opt += 'VBS/CredentialGuard' }
+    if ($AggressiveNetwork)       { $opt += 'AggressiveNetwork' }
+    if ($RestrictOutboundFirewall){ $opt += 'RestrictOutboundFirewall' }
+    if ($DisableRDP)              { $opt += 'DisableRDP' }
+    if ($HardenRemovableStorage)  { $opt += 'HardenRemovableStorage' }
+    if ($DisableWSH)              { $opt += 'DisableWSH' }
+    if ($DisablePowerShellV2)     { $opt += 'DisablePSv2' }
+    if ($IncludePrivacy)          { $opt += 'Privacy' }
+    $optStr = if ($opt.Count) { $opt -join ', ' } else { '(none - baseline only)' }
+    ('{0,-14}: {1}' -f 'Options', $optStr) | Write-Host
+    if ($Skip) { ('{0,-14}: {1}' -f 'Skipping', ($Skip -join ', ')) | Write-Host }
+    Write-Host $bar -ForegroundColor Cyan
+}
+
+function Write-FinalReport {
+    $elapsed = (Get-Date) - $Script:StartTime
+    $bar = '=' * 92
+    Write-Host ''
+    Write-Host $bar -ForegroundColor Cyan
+    Write-Host '   HARDENING RUN COMPLETE' -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor Cyan
+    Write-Log -Level INFO -Message ('Changes applied : {0}' -f $Script:Counters.Changed)
+    Write-Log -Level INFO -Message ('Audited (logged): {0}' -f $Script:Counters.Audited)
+    Write-Log -Level INFO -Message ('Failures        : {0}' -f $Script:Counters.Failed)
+    Write-Log -Level INFO -Message ('Manual items    : {0}' -f $Script:Counters.Recommend)
+    Write-Log -Level INFO -Message ('Elapsed         : {0:hh\:mm\:ss}' -f $elapsed)
+
+    if ($Script:Recommend.Count -gt 0) {
+        Write-Host ''
+        Write-Host ('   RECOMMENDED MANUAL FOLLOW-UPS ({0})' -f $Script:Recommend.Count) -ForegroundColor Magenta
+        Write-Host ('   ' + ('-' * 60)) -ForegroundColor Magenta
+        $i = 1
+        foreach ($r in $Script:Recommend) {
+            Write-Host ('   {0,2}. {1}' -f $i, $r) -ForegroundColor Magenta
+            $i++
+        }
+    }
+
+    if (-not $WhatIfPreference) {
+        Write-Host ''
+        Write-Log -Level INFO -Message ('Change log  : {0}' -f $Script:LogFile)
+        Write-Log -Level INFO -Message ('Restore data: {0}' -f $Script:ManifestFile)
+        Write-Log -Level INFO -Message ('Run summary : {0}' -f (Join-Path $Script:LogDir 'RunSummary.json'))
+        Write-Log -Level INFO -Message ('Transcript  : {0}' -f $Script:TranscriptFile)
+        Write-Log -Level INFO -Message ('Reg backups : {0}' -f $Script:RegBackupDir)
+    }
+
+    Write-Host ''
+    if ($WhatIfPreference) {
+        Write-Log -Level INFO -Message 'PREVIEW ONLY (-WhatIf): nothing was changed. Re-run without -WhatIf to apply.'
+    }
+    elseif ($Script:RebootNeeded) {
+        Write-Log -Level WARN -Message 'A REBOOT is required for some changes (SMBv1 removal, VBS/Credential Guard, PSv2 removal, LSA protection, TLS) to take full effect.'
+    }
+    else {
+        Write-Log -Level OK -Message 'Done. Review the recommendations above and validate critical workflows.'
+    }
+    Write-Host ''
+}
+
+# ----------------------------------------------------------------------------------------------------
+#  MAIN
+# ----------------------------------------------------------------------------------------------------
+$ErrorActionPreference = 'Continue'
+
+try {
+    $HostInfo = Get-HostInfo
+    Write-Banner -HostInfo $HostInfo
+
+    if (-not $HostInfo.IsWin11) {
+        Write-Log -Level WARN -Message 'Host does not report as Windows 11 (build < 22000). Most settings still apply, but this baseline is tuned for Windows 11.'
+    }
+    if ($HostInfo.PSEdition -eq 'Core') {
+        Write-Log -Level WARN -Message 'Running under PowerShell 7+. Several CIM/CDXML cmdlets run through the Windows PowerShell compatibility layer; Windows PowerShell 5.1 is recommended for the cleanest run.'
+    }
+    if ($HostInfo.Edition -match 'Core') {
+        Write-Log -Level WARN -Message 'Windows 11 Home edition detected. Registry-based settings still apply, but Credential Guard (-EnableVBS) is not supported on Home, and some policies normally managed via Local Group Policy Editor have no GUI here (registry writes still work).'
+        Add-Recommendation 'Windows 11 Home: Credential Guard will not activate even though the registry keys are set (hardware VBS/HVCI may still work). Consider upgrading to Pro if centralized policy management or Credential Guard is required.'
+    }
+
+    # ---- Confirmation gate ----
+    if ($WhatIfPreference) {
+        Write-Host ''
+        Write-Host '   -WhatIf specified: PREVIEW ONLY. No changes will be written.' -ForegroundColor Yellow
+    }
+    elseif (-not $Force) {
+        Write-Host ''
+        Write-Host '   ALL-OR-NOTHING MODE: this applies EVERY hardening module at maximum'     -ForegroundColor Yellow
+        Write-Host '   strength, including the disruptive ones (VBS/Credential Guard, RDP'      -ForegroundColor Yellow
+        Write-Host '   disabled, aggressive name-resolution lockdown, outbound firewall block'  -ForegroundColor Yellow
+        Write-Host '   on Public networks, removable-media execute/write denial, WSH and'       -ForegroundColor Yellow
+        Write-Host '   PowerShell v2 removal). Expect real workflow breakage if you rely on'     -ForegroundColor Yellow
+        Write-Host '   any of these. Use -Lenient for the old conservative/opt-in defaults.'      -ForegroundColor Yellow
+        Write-Host '   A System Restore Point and registry-root backups are taken first,'      -ForegroundColor Yellow
+        Write-Host '   and every registry change is recorded to a JSON restore manifest.'      -ForegroundColor Yellow
+        Write-Host '   If you have not already, abort and run once with -WhatIf to preview.'    -ForegroundColor Yellow
+        Write-Host ''
+        $resp = Read-Host '   Type YES (all caps) to proceed'
+        if ($resp -cne 'YES') {
+            Write-Host '   Aborted by user. Nothing was changed.' -ForegroundColor Red
+            return
+        }
+    }
+
+    # ---- Environment + pre-change safety net ----
+    Initialize-Environment
+    Write-Log -Level INFO -Message ('Hardening started {0}' -f $Script:StartTime.ToString('yyyy-MM-dd HH:mm:ss'))
+    Write-Log -Level INFO -Message ('Output directory: {0}' -f $Script:LogDir)
+    Write-Log -Level INFO -Message ('Invocation: ASRMode={0}; CFA={1}; EnableVBS={2}; AggressiveNetwork={3}; RestrictOutboundFirewall={4}; DisableRDP={5}; HardenRemovableStorage={6}; DisableWSH={7}; DisablePowerShellV2={8}; IncludePrivacy={9}' -f `
+        $ASRMode, $ControlledFolderAccess, [bool]$EnableVBS, [bool]$AggressiveNetwork, [bool]$RestrictOutboundFirewall, [bool]$DisableRDP, [bool]$HardenRemovableStorage, [bool]$DisableWSH, [bool]$DisablePowerShellV2, [bool]$IncludePrivacy)
+
+    New-RestorePointSafe
+    Backup-RegistryRoots
+
+    # ---- Run modules (switch-gating lives inside each function; -Skip handled here) ----
+    foreach ($key in $Script:Modules.Keys) {
+        if (Test-Skip $key) { continue }
+        $fn = 'Invoke-{0}' -f $key
+        if (-not (Get-Command $fn -CommandType Function -ErrorAction SilentlyContinue)) {
+            Write-Log -Level WARN -Message ("No implementation for module '{0}' ({1}); skipping." -f $key, $fn)
+            continue
+        }
+        try {
+            & $fn
+        }
+        catch {
+            $Script:Counters.Failed++
+            Write-Log -Level ERROR -Message ("Module '{0}' raised an error: {1}" -f $key, $_.Exception.Message)
+            Write-Log -Level ERROR -Message ($_.ScriptStackTrace)
+        }
+    }
+
+    Save-Manifest
+    Save-RunSummary -HostInfo $HostInfo
+    Write-FinalReport
+}
+catch {
+    Write-Log -Level ERROR -Message ("Fatal error: {0}" -f $_.Exception.Message)
+    if ($_.ScriptStackTrace) { Write-Log -Level ERROR -Message $_.ScriptStackTrace }
+    $Script:Counters.Failed++
+}
+finally {
+    try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch {}
+}
+
+# Exit code for automation (Intune/RMM/CI): 0 = clean or WhatIf preview, 1 = one or more module failures.
+# Only meaningful when invoked as a standalone process (powershell.exe -File ...); dot-sourcing/ISE ignore exit.
+if (-not $WhatIfPreference -and $Script:Counters.Failed -gt 0) {
+    exit 1
+}
+exit 0
