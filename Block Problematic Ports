@@ -1,0 +1,247 @@
+SYNOPSIS
+    Blocks a defined list of problematic / high-risk ports in Windows Firewall
+    (TCP + UDP, inbound + outbound, Profile = Any), turns on Windows Firewall
+    logging for all profiles, and drops a shortcut to the log file on the
+    Desktop.
+
+.DESCRIPTION
+    1. Removes any block rules THIS script previously created (group
+       "Block Problematic Ports" / DisplayName prefix "BLOCK-PROBLEMATIC-").
+    2. Creates ONE consolidated Block rule per Protocol x Direction
+       (TCP-In, TCP-Out, UDP-In, UDP-Out = 4 rules total) covering every
+       port in the list, instead of one rule per port. New-NetFirewallRule
+       accepts a full port list per rule (Windows Firewall/WMI supports up
+       to 300 ports per rule) -- this is what makes the script fast: 4 CIM
+       calls instead of hundreds.
+    3. Verifies the 4 rules are present, enabled, set to Block, and reports
+       how many ports are attached to each.
+    4. Turns on Windows Firewall logging (dropped AND allowed packets) for
+       the Domain/Private/Public profiles, pointed at a log file outside the
+       default system32 path so it's actually readable without elevation.
+    5. Creates a "Firewall Log.lnk" shortcut on the Desktop (current user,
+       plus the Public Desktop so every account on the machine sees it)
+       that opens straight to the log file.
+
+    It only ever touches its own firewall rules - no other firewall rules
+    are read, modified, or deleted. Logging changes apply to the built-in
+    Windows Firewall log, not a custom log of its own.
+
+.NOTES
+    PowerShell 7 (pwsh), run as Administrator.
+
+    Speed change vs. prior version:
+      Old: 1 rule per (port x protocol x direction) -> ~300+ New-NetFirewallRule
+           calls. Each call round-trips through the CIM/WMI firewall provider,
+           which is the slow part (not the port count) -- so hundreds of tiny
+           calls took noticeably longer than a handful of larger ones.
+      New: 1 rule per (protocol x direction) with the full port list attached
+           -> 4 calls total. Same blocking behavior, a small fraction of the
+           runtime, and a much smaller/easier-to-audit rule set in the
+           Windows Firewall console.
+
+    Trade-off to be aware of: in the Firewall GUI you'll now see 4 rules
+    (e.g. "BLOCK-PROBLEMATIC-TCP-In") each covering ~100 ports, rather than
+    one self-named rule per port. The full port list is written into each
+    rule's Description field for auditing, and this script's own verify
+    step reports the port count per rule.
+
+    New port groups added below (legacy cleartext protocols, classic
+    backdoor/C2 ports, VNC/TeamViewer, exposed dev databases) -- see the
+    inline comments on each line/block for why. A couple of these
+    (TeamViewer, the DB ports) are things some people run intentionally;
+    if any of that is legitimate on this machine, delete that line before
+    running.
+
+    LOGGING LOCATION: the Windows Firewall's default log path
+    (%systemroot%\system32\LogFiles\Firewall\pfirewall.log) is locked down
+    to Administrators/SYSTEM by ACL, so a desktop shortcut to it would fail
+    to open for a standard user. This script instead points the firewall
+    log at C:\ProgramData\FirewallLogs\pfirewall.log and grants the local
+    Users group Read access there, so double-clicking the desktop shortcut
+    works without elevation. The log only contains connection metadata
+    (addresses, ports, allow/block) - no packet contents - but it's still
+    a small amount of information disclosure to every local account on a
+    shared machine; if that's not acceptable here, remove the icacls line
+    below and the log will inherit the ProgramData folder's normal
+    (admin-only-write, user-read) permissions instead.
+#>
+
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+$RuleGroup   = 'Block Problematic Ports'
+$RulePrefix  = 'BLOCK-PROBLEMATIC'
+$LogDir      = 'C:\ProgramData\FirewallLogs'
+$LogPath     = Join-Path $LogDir 'pfirewall.log'
+$LogMaxKB    = 32767   # maximum Windows Firewall allows
+$ShortcutName = 'Firewall Log.lnk'
+
+# Target ports (ranges expand automatically). Edit here to adjust the list.
+$PortSpec = @(
+    20, 21, 22, 23, 69, 
+    111, 135, 136, 137, 138, 139,
+    162, 445, 512, 513, 514, 554, 
+    1024, 1433, 1434, 1688, 1701, 1723, 1900, 
+    2049, 2177, 2869,
+    3306, 3389, 3390, 3391, 3392, 3540, 3702,
+    4444,
+    5000, 5004, 5005, 5353, 5355, 5357, 5358, 5432, 5445, 5900, 5901, 5902, 5938, 5985, 5986,
+    6001, 6002, 6379, 6666, 6667, 6697,
+    7000, 7001, 7010, 7011, 7100, 7235, 7236, 7250, 7777, 7778, 7779, 7780, 7781,
+    8008, 8009, 8150, 8151, 8443, 8612, 8554, 8555, 8556, 8556, 8558,
+    9200,
+    10243, 10246, 10247, 12345, 12346,
+    27017, 23554, 23555, 23556,
+    31337,
+    47000,
+    50004, 50005, 50006, 50007, 50008, 50009, 50010, 50011, 50012, 50013
+)
+$TargetPorts   = $PortSpec | Sort-Object -Unique
+$Protocols     = @('TCP', 'UDP')
+$Directions    = @('Inbound', 'Outbound')
+$ExpectedRules = $Protocols.Count * $Directions.Count   # now just 4, not ports x proto x dir
+
+# ----------------------------------------------------------------------------
+# Run
+# ----------------------------------------------------------------------------
+Write-Host ""
+Write-Host "Block-ProblematicPorts" -ForegroundColor Cyan
+Write-Host ("Target ports: {0} unique  ->  {1} consolidated firewall rules" -f $TargetPorts.Count, $ExpectedRules) -ForegroundColor Cyan
+Write-Host ""
+
+# --- 1. Remove our previously created rules ---------------------------------
+Write-Host "Removing previously created rules..." -ForegroundColor Yellow
+$old = @(Get-NetFirewallRule -ErrorAction SilentlyContinue |
+         Where-Object { $_.Group -eq $RuleGroup -or $_.DisplayName -like "$RulePrefix-*" })
+if ($old.Count -gt 0) {
+    try {
+        $old | Remove-NetFirewallRule -ErrorAction Stop
+    } catch {
+        foreach ($r in $old) { try { $r | Remove-NetFirewallRule -ErrorAction Stop } catch {} }
+    }
+    Write-Host ("  Removed {0} old rule(s)." -f $old.Count) -ForegroundColor Green
+} else {
+    Write-Host "  None found." -ForegroundColor Gray
+}
+Write-Host ""
+
+# --- 2. Create block rules ----------------------------------------------------
+# One rule per Protocol x Direction, each carrying the FULL port list.
+# (WMI/Windows Firewall supports up to 300 ports per rule; we're at ~100.)
+Write-Host "Creating block rules..." -ForegroundColor Yellow
+$created     = 0
+$failed      = 0
+$portListStr = $TargetPorts -join ','
+
+foreach ($proto in $Protocols) {
+    foreach ($dir in $Directions) {
+        $short = if ($dir -eq 'Inbound') { 'In' } else { 'Out' }
+        $name  = "$RulePrefix-$proto-$short"
+        $params = @{
+            DisplayName = $name
+            Group       = $RuleGroup
+            Direction   = $dir
+            Action      = 'Block'
+            Protocol    = $proto
+            Profile     = 'Any'
+            Enabled     = 'True'
+            Description = "Block $proto $dir traffic on $($TargetPorts.Count) high-risk ports: $portListStr"
+            ErrorAction = 'Stop'
+        }
+        # Inbound blocks the local listening port; outbound blocks the remote dest port.
+        if ($dir -eq 'Inbound') { $params.LocalPort = $TargetPorts } else { $params.RemotePort = $TargetPorts }
+
+        try {
+            New-NetFirewallRule @params | Out-Null
+            $created++
+            Write-Host ("  [OK]   {0}  ({1} ports)" -f $name, $TargetPorts.Count) -ForegroundColor Green
+        } catch {
+            $failed++
+            Write-Host ("  [FAIL] {0}: {1}" -f $name, $_.Exception.Message) -ForegroundColor Red
+        }
+    }
+}
+Write-Host ""
+$col = if ($failed) { 'Yellow' } else { 'Green' }
+Write-Host ("  Created {0}/{1} rules ({2} failed)." -f $created, $ExpectedRules, $failed) -ForegroundColor $col
+Write-Host ""
+
+# --- 3. Verify ---------------------------------------------------------------
+Write-Host "Verifying active rules..." -ForegroundColor Yellow
+$live = @(Get-NetFirewallRule -ErrorAction SilentlyContinue |
+          Where-Object { $_.Group -eq $RuleGroup -and $_.Enabled -eq 'True' -and $_.Action -eq 'Block' })
+$col = if ($live.Count -eq $ExpectedRules) { 'Green' } else { 'Yellow' }
+Write-Host ("  {0}/{1} rules active and blocking." -f $live.Count, $ExpectedRules) -ForegroundColor $col
+
+foreach ($rule in ($live | Sort-Object DisplayName)) {
+    try {
+        $filter = $rule | Get-NetFirewallPortFilter -ErrorAction Stop
+        $ports  = if ($rule.Direction -eq 'Inbound') { $filter.LocalPort } else { $filter.RemotePort }
+        $count  = @($ports -split ',' | Where-Object { $_ -and $_ -ne 'Any' }).Count
+        Write-Host ("    {0}: {1} port(s) attached" -f $rule.DisplayName, $count) -ForegroundColor Gray
+    } catch {
+        Write-Host ("    {0}: could not read port filter" -f $rule.DisplayName) -ForegroundColor DarkGray
+    }
+}
+Write-Host ""
+
+# --- 4. Turn on Windows Firewall logging -------------------------------------
+Write-Host "Enabling Windows Firewall logging (Domain/Private/Public)..." -ForegroundColor Yellow
+try {
+    if (-not (Test-Path $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+
+    # Let local Users read the log directory/file without elevation, since
+    # the shortcut on the Desktop needs to open it for a non-admin session.
+    try {
+        icacls $LogDir /grant "*S-1-5-32-545:(OI)(CI)R" /T /C | Out-Null   # S-1-5-32-545 = built-in Users
+    } catch {
+        Write-Host ("  WARNING: could not relax permissions on {0}: {1}" -f $LogDir, $_.Exception.Message) -ForegroundColor Yellow
+    }
+
+    Set-NetFirewallProfile -All `
+        -LogFileName $LogPath `
+        -LogMaxSizeKilobytes $LogMaxKB `
+        -LogAllowed True `
+        -LogBlocked True `
+        -LogIgnored True `
+        -ErrorAction Stop
+
+    Write-Host ("  Logging enabled. Allowed + blocked + ignored connections logging to:" ) -ForegroundColor Green
+    Write-Host ("    {0}  (max {1} KB per profile)" -f $LogPath, $LogMaxKB) -ForegroundColor Green
+} catch {
+    Write-Host ("  [FAIL] Could not enable firewall logging: {0}" -f $_.Exception.Message) -ForegroundColor Red
+}
+Write-Host ""
+
+# --- 5. Put a shortcut to the log on the Desktop ------------------------------
+Write-Host "Creating Desktop shortcut to the firewall log..." -ForegroundColor Yellow
+try {
+    # Log file may not exist on disk until the first write occurs; touch it
+    # so the shortcut has something to point at immediately.
+    if (-not (Test-Path $LogPath)) {
+        New-Item -ItemType File -Path $LogPath -Force | Out-Null
+    }
+
+    $wsh = New-Object -ComObject WScript.Shell
+
+    $desktops = @(
+        [Environment]::GetFolderPath('Desktop')                      # current user
+        'C:\Users\Public\Desktop'                                    # every account on the machine
+    ) | Sort-Object -Unique | Where-Object { Test-Path $_ }
+
+    foreach ($desktop in $desktops) {
+        $shortcutPath = Join-Path $desktop $ShortcutName
+        $shortcut = $wsh.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $LogPath
+        $shortcut.WorkingDirectory = $LogDir
+        $shortcut.IconLocation = 'C:\Windows\System32\notepad.exe,0'
+        $shortcut.Description = 'Windows Firewall connection log (opens in default .log app)'
+        $shortcut.Save()
+        Write-Host ("  [OK] {0}" -f $shortcutPath) -ForegroundColor Green
+    }
+} catch {
+    Write-Host ("  [FAIL] Could not create desktop shortcut: {0}" -f $_.Exception.Message) -ForegroundColor Red
+}
+Write-Host ""
